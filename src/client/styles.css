@@ -214,6 +214,12 @@ p {
   background: #1b2a3c;
 }
 
+/* Right-aligned, also when it wraps under the title; the empty live region takes no room. */
+.scene__status {
+  margin-left: auto;
+  text-align: right;
+}
+
 .scene__channel {
   color: var(--muted);
   margin: 0;

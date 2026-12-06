@@ -46,9 +46,12 @@
         <section class="scene" aria-labelledby="scene-title">
           <div class="scene__head">
             <h1 id="scene-title" class="scene__title" tabindex="-1"></h1>
-            <p id="channel" class="scene__channel"></p>
-            <!-- Only connection problems go here, so the player count is never announced. -->
-            <p id="connection" class="scene__channel" role="status"></p>
+            <!-- One slot: the count line, or a connection problem in its place. -->
+            <div class="scene__status">
+              <p id="channel" class="scene__channel"></p>
+              <!-- Only connection problems go here, so the player count is never announced. -->
+              <p id="connection" class="scene__channel" role="status"></p>
+            </div>
           </div>
           <div class="scene__view">
             <canvas id="canvas" class="scene__canvas" aria-hidden="true"></canvas>

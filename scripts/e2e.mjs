@@ -1200,6 +1200,9 @@ function measure(page) {
     const c = box(canvas);
     m.canvas = `${Math.round(c.width)}x${Math.round(c.height)}`;
     m.canvasWidth = c.width;
+    // The player count line is right-aligned with the canvas (its right edge minus the canvas's).
+    const count = document.getElementById('channel');
+    if (count.offsetParent !== null) m.countOffset = box(count).right - c.right;
     // Visible and not covered: inside the window, and the top element at its center and corners.
     m.canvasShown =
       inside(c) &&
@@ -1280,6 +1283,13 @@ async function layout(browser, lang, log) {
           );
           if (width === 360) {
             await page.screenshot({ path: join(out, `layout-${lang}-360x640-character.png`) });
+          }
+          if (width === 1280 || width === 390) {
+            check(
+              Math.abs(m.countOffset) <= 4,
+              `${width}x${height}: the player count line ends at the canvas's right edge (${m.countOffset?.toFixed(1)} px off)`,
+              log,
+            );
           }
         }
         check(
