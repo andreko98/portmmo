@@ -270,3 +270,49 @@ describe('emote limit per player across channels', () => {
     expect(await limited(back)).toMatchObject({ t: 'error', code: 'rate_limited' });
   });
 });
+
+// Fault injection, test only: drop() of every channel object throws until restored.
+describe('old channel failing during a zone change', () => {
+  const breakDrop = async (zone: string, n: number) => {
+    let original: unknown;
+    await runInDurableObject(channel(zone, n), (instance) => {
+      const proto = Object.getPrototypeOf(instance) as { drop: unknown };
+      original = proto.drop;
+      proto.drop = () => {
+        throw new Error('injected drop failure');
+      };
+    });
+    return () =>
+      runInDurableObject(channel(zone, n), (instance) => {
+        (Object.getPrototypeOf(instance) as { drop: unknown }).drop = original;
+      });
+  };
+
+  it('the join into the new zone still works, and the ghost clears when the old socket closes', async () => {
+    const a = await join('meadow');
+    const b = await join('meadow');
+    expect(b.welcome.ch).toBe(a.welcome.ch);
+    const restore = await breakDrop('meadow', a.welcome.ch);
+    try {
+      expect((await prod('/api/zone', { cookie: a.cookie, body: { zone: 'town' } })).status).toBe(
+        200,
+      );
+      const moved = await connect(a.cookie, a.name);
+      expect(moved.welcome).toMatchObject({ zone: 'town' });
+      // The old channel could not report the last emote time, so the limit assumes one just now.
+      moved.client.send({ t: 'emote', id: 'wave' });
+      expect(await moved.client.next((m) => m.t === 'error' || m.t === 'emote')).toMatchObject({
+        t: 'error',
+        code: 'rate_limited',
+      });
+      expect(b.client.of('leave')).toEqual([]); // still a ghost: the failed drop removed nothing
+      a.client.close(); // the old tab closes its socket when it reconnects
+      expect(await b.client.next((m) => m.t === 'leave')).toEqual({
+        t: 'leave',
+        pid: a.welcome.you,
+      });
+    } finally {
+      await restore();
+    }
+  });
+});

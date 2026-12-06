@@ -44,7 +44,7 @@ export async function joinChannel(
       // Joining another channel than the last one: leave that one first and bring the last emote
       // time along, so the 3 s limit holds per player and not per channel.
       usage.doRequests += 1;
-      lastEmoteAt = await env.CHANNEL.get(env.CHANNEL.idFromName(row.channel)).drop(row.id);
+      lastEmoteAt = await leaveChannel(env, row.channel, row.id);
     }
     const stub = env.CHANNEL.get(env.CHANNEL.idFromName(name));
     usage.doRequests += 1;
@@ -63,4 +63,18 @@ export async function joinChannel(
     return response;
   }
   return fail(503, 'all_channels_full');
+}
+
+/**
+ * Drops the character from a channel and returns its last emote time there. When that channel
+ * fails, the join still goes ahead: the limit then assumes an emote just now (at most a 3 s wait),
+ * and the old socket's ghost goes away when that socket closes.
+ */
+async function leaveChannel(env: Env, channel: string, guestId: string): Promise<number> {
+  try {
+    return await env.CHANNEL.get(env.CHANNEL.idFromName(channel)).drop(guestId);
+  } catch (error) {
+    console.error('could not remove the character from its previous channel', error);
+    return Date.now();
+  }
 }
