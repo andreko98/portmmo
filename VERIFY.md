@@ -59,7 +59,14 @@ start from an empty database.
 
 ## Feature map
 
-| Feature                                 | Code                                   | Tests                        |
-| --------------------------------------- | -------------------------------------- | ---------------------------- |
-| Health endpoint with migration version  | `src/worker/app.ts`                    | `test/worker/health.test.ts` |
-| Production and dev configs stay in sync | `wrangler.jsonc`, `wrangler.dev.jsonc` | `test/unit/config.test.ts`   |
+| Feature                                                                                                                                       | Code                                                          | Tests                              |
+| --------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------- | ---------------------------------- |
+| Health endpoint with migration version                                                                                                        | `src/worker/app.ts`                                           | `test/worker/health.test.ts`       |
+| Production and dev configs stay in sync                                                                                                       | `wrangler.jsonc`, `wrangler.dev.jsonc`                        | `test/unit/config.test.ts`         |
+| Guest sessions: server-generated id, `__Host-pm` cookie, tamper/forgery/expiry -> 401, key rotation, Origin check, deny when keys are missing | `src/worker/session.ts`, `src/worker/app.ts`                  | `test/worker/session.test.ts`      |
+| Guest creation limits (per IP and hour, per day), 503 on database failure                                                                     | `src/worker/app.ts`                                           | `test/worker/session.test.ts`      |
+| Progress formula: equals a kill-by-kill replay, deterministic, 12 h cap, splitting pays the same                                              | `src/shared/progress.ts`                                      | `test/unit/progress.test.ts`       |
+| Progress benchmark: 12 h vs 1 min claim CPU                                                                                                   | `src/shared/progress.ts`                                      | `test/unit/progress-bench.test.ts` |
+| Claim: pays the formula once per window, 60 s cooldown, concurrent duplicates pay once, client values ignored                                 | `src/worker/app.ts`, `src/worker/game.ts`, `src/worker/db.ts` | `test/worker/game.test.ts`         |
+| Zone change and equip (ownership, slot, stats)                                                                                                | `src/worker/app.ts`, `src/worker/game.ts`                     | `test/worker/game.test.ts`         |
+| Dev clock only in the dev entry; production denies every override                                                                             | `src/worker/dev.ts`, `src/worker/index.ts`                    | `test/worker/prod-clock.test.ts`   |

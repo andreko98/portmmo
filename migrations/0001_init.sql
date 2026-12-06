@@ -18,9 +18,10 @@ CREATE TABLE characters (
   created_at INTEGER NOT NULL
 );
 
--- Counters that limit guest creation (per day, per IP hash and hour). Old buckets are deleted lazily.
+-- Counters that limit guest creation: one row 'day' (period = UTC day) and one row per keyed IP
+-- hash (period = UTC hour). A new period resets the count in place, so nothing needs cleaning up.
 CREATE TABLE guest_quota (
   bucket TEXT PRIMARY KEY,
-  count INTEGER NOT NULL,
-  expires_at INTEGER NOT NULL
+  period INTEGER NOT NULL,
+  count INTEGER NOT NULL
 );

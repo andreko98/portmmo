@@ -1,0 +1,94 @@
+// D1 access that counts rows read and written from each result's meta (budget measurement).
+
+export interface Usage {
+  d1RowsRead: number;
+  d1RowsWritten: number;
+  /** Requests this Worker request sent to Durable Objects (channel probes included). */
+  doRequests: number;
+}
+
+export interface CharacterRow {
+  id: string;
+  name: string;
+  look: string;
+  seed: number;
+  level: number;
+  xp: number;
+  gold: number;
+  zone: string;
+  window_start: number;
+  last_claim_at: number;
+  weapon: string | null;
+  armor: string | null;
+  inventory: string;
+  rev: number;
+  created_at: number;
+}
+
+export class Db {
+  readonly usage: Usage = { d1RowsRead: 0, d1RowsWritten: 0, doRequests: 0 };
+
+  constructor(private readonly d1: D1Database) {}
+
+  private track(meta: D1Meta): void {
+    this.usage.d1RowsRead += meta.rows_read ?? 0;
+    this.usage.d1RowsWritten += meta.rows_written ?? 0;
+  }
+
+  async all<T>(sql: string, ...args: unknown[]): Promise<T[]> {
+    const result = await this.d1
+      .prepare(sql)
+      .bind(...args)
+      .all<T>();
+    this.track(result.meta);
+    return result.results;
+  }
+
+  async first<T>(sql: string, ...args: unknown[]): Promise<T | null> {
+    return (await this.all<T>(sql, ...args))[0] ?? null;
+  }
+
+  /** Runs a write; returns the number of rows it changed. */
+  async run(sql: string, ...args: unknown[]): Promise<number> {
+    const result = await this.d1
+      .prepare(sql)
+      .bind(...args)
+      .run();
+    this.track(result.meta);
+    return result.meta.changes ?? 0;
+  }
+
+  /** Runs statements in one transaction; returns each statement's rows. */
+  async batch<T>(statements: { sql: string; args: unknown[] }[]): Promise<T[][]> {
+    const results = await this.d1.batch<T>(
+      statements.map(({ sql, args }) => this.d1.prepare(sql).bind(...args)),
+    );
+    for (const result of results) this.track(result.meta);
+    return results.map((result) => result.results);
+  }
+
+  character(id: string): Promise<CharacterRow | null> {
+    return this.first<CharacterRow>('SELECT * FROM characters WHERE id = ?', id);
+  }
+
+  /** Writes the whole row if nobody changed it since it was read (optimistic concurrency). */
+  async saveCharacter(row: CharacterRow): Promise<boolean> {
+    const changed = await this.run(
+      `UPDATE characters SET level = ?, xp = ?, gold = ?, zone = ?, window_start = ?,
+         last_claim_at = ?, weapon = ?, armor = ?, inventory = ?, rev = rev + 1
+       WHERE id = ? AND rev = ?`,
+      row.level,
+      row.xp,
+      row.gold,
+      row.zone,
+      row.window_start,
+      row.last_claim_at,
+      row.weapon,
+      row.armor,
+      row.inventory,
+      row.id,
+      row.rev,
+    );
+    return changed === 1;
+  }
+}

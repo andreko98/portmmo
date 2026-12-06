@@ -1,29 +1,244 @@
+import { ITEMS, ZONES } from '../shared/content';
+import { Db, type CharacterRow } from './db';
+import {
+  cooldownLeft,
+  inventoryOf,
+  newCharacter,
+  publicState,
+  settle,
+  settleBeforeChange,
+} from './game';
 import { fail, json } from './http';
+import { joinChannel } from './lobby';
+import {
+  ipBucket,
+  newGuestId,
+  readSession,
+  sessionCookie,
+  sessionKeys,
+  signSession,
+  type Session,
+} from './session';
 
-/** Server clock. Production passes Date.now; only tests and the dev entry pass anything else. */
+/** Game clock per character. Production passes Date.now; only tests and the dev entry differ. */
 export type Clock = (guestId: string) => number;
 
 export interface Deps {
   now: Clock;
+  /** Dev only: report D1 rows and Durable Object requests per response (budget measurement). */
+  reportUsage?: boolean;
 }
 
-export async function handle(request: Request, env: Env, _deps: Deps): Promise<Response> {
+interface Context {
+  request: Request;
+  env: Env;
+  deps: Deps;
+  db: Db;
+  keys: NonNullable<Awaited<ReturnType<typeof sessionKeys>>>;
+}
+
+const MAX_BODY_BYTES = 1024;
+
+export async function handle(request: Request, env: Env, deps: Deps): Promise<Response> {
+  const db = new Db(env.DB);
+  let response: Response;
+  try {
+    response = await route(request, env, deps, db);
+  } catch (error) {
+    console.error('request failed', error);
+    response = fail(503, 'unavailable');
+  }
+  if (deps.reportUsage && response.status !== 101) {
+    response.headers.set('x-portmmo-usage', JSON.stringify(db.usage));
+  }
+  return response;
+}
+
+async function route(request: Request, env: Env, deps: Deps, db: Db): Promise<Response> {
   const url = new URL(request.url);
-  if (url.pathname === '/api/health' && request.method === 'GET') return health(env);
+  const key = `${request.method} ${url.pathname}`;
+  if (key === 'GET /api/health') return health(db);
+
+  const keys = await sessionKeys(env);
+  if (!keys) return fail(503, 'not_configured');
+  const isWebSocket = url.pathname === '/api/ws';
+  if ((request.method === 'POST' || isWebSocket) && request.headers.get('Origin') !== url.origin) {
+    return fail(403, 'bad_origin');
+  }
+  const c: Context = { request, env, deps, db, keys };
+  switch (key) {
+    case 'POST /api/guest':
+      return createGuest(c);
+    case 'GET /api/me':
+      return withCharacter(c, async (row, session) =>
+        json({ state: publicState(row, deps.now(row.id)) }, 200, await renewal(c, session)),
+      );
+    case 'POST /api/claim':
+      return withCharacter(c, (row) => claim(c, row));
+    case 'POST /api/zone':
+      return withCharacter(c, (row) => changeZone(c, row));
+    case 'POST /api/equip':
+      return withCharacter(c, (row) => equip(c, row));
+    case 'GET /api/ws':
+      return withCharacter(c, (row) => joinChannel(request, env, row, db.usage, deps.reportUsage));
+  }
   return fail(404, 'not_found');
 }
 
 /** Doctor: the database answers and the last applied migration is known. */
-async function health(env: Env): Promise<Response> {
+async function health(db: Db): Promise<Response> {
   try {
-    const row = await env.DB.prepare(
+    const row = await db.first<{ name: string }>(
       'SELECT name FROM d1_migrations ORDER BY id DESC LIMIT 1',
-    ).first<{
-      name: string;
-    }>();
+    );
     if (!row) return json({ status: 'error', reason: 'no_migrations' }, 503);
     return json({ status: 'ok', migration: row.name });
   } catch {
     return json({ status: 'error', reason: 'database_unavailable' }, 503);
   }
+}
+
+async function withCharacter(
+  c: Context,
+  action: (row: CharacterRow, session: Session) => Promise<Response>,
+): Promise<Response> {
+  const session = await readSession(c.request, c.keys);
+  if (!session) return fail(401, 'no_session');
+  const row = await c.db.character(session.guestId);
+  if (!row) return fail(401, 'no_session');
+  return action(row, session);
+}
+
+/** Re-issues the cookie with the current key when it was signed by an older key or is over a day old. */
+async function renewal(c: Context, session: Session): Promise<HeadersInit> {
+  if (!session.renew) return {};
+  const value = await signSession(c.keys, session.guestId, Math.floor(Date.now() / 1000));
+  return { 'Set-Cookie': sessionCookie(value) };
+}
+
+/** Reads a small JSON object body. Fields other than the ones a route asks for are ignored. */
+async function body(request: Request): Promise<Record<string, unknown> | null> {
+  if (!request.headers.get('Content-Type')?.startsWith('application/json')) return null;
+  const text = await request.text();
+  if (text.length > MAX_BODY_BYTES) return null;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function limit(value: string | undefined, fallback: number): number {
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 0 ? n : fallback;
+}
+
+const QUOTA_UPSERT = `INSERT INTO guest_quota (bucket, period, count) VALUES (?, ?, 1)
+  ON CONFLICT(bucket) DO UPDATE SET
+    count = CASE WHEN period = excluded.period THEN count + 1 ELSE 1 END,
+    period = excluded.period
+  RETURNING count`;
+
+/** "Play": returns the cookie's character, or creates one within the per-day and per-IP limits. */
+async function createGuest(c: Context): Promise<Response> {
+  const { request, env, deps, db, keys } = c;
+  const existing = await readSession(request, keys);
+  if (existing) {
+    const row = await db.character(existing.guestId);
+    if (row) {
+      return json({ state: publicState(row, deps.now(row.id)) }, 200, await renewal(c, existing));
+    }
+  }
+  const realNow = Date.now();
+  const hour = Math.floor(realNow / 3_600_000);
+  const day = Math.floor(hour / 24);
+  const ip = request.headers.get('CF-Connecting-IP') ?? 'unknown';
+  const counts = await db.batch<{ count: number }>([
+    { sql: QUOTA_UPSERT, args: ['day', day] },
+    { sql: QUOTA_UPSERT, args: [`ip:${await ipBucket(keys, ip)}`, hour] },
+  ]);
+  const perDay = counts[0]?.[0];
+  const perIp = counts[1]?.[0];
+  if ((perDay?.count ?? 0) > limit(env.GUEST_LIMIT_PER_DAY, 1000)) {
+    const retryAfterS = Math.ceil(((day + 1) * 86_400_000 - realNow) / 1000);
+    return json({ error: 'too_many_guests', scope: 'day', retryAfterS }, 429, {
+      'Retry-After': String(retryAfterS),
+    });
+  }
+  if ((perIp?.count ?? 0) > limit(env.GUEST_LIMIT_PER_IP_HOUR, 5)) {
+    const retryAfterS = Math.ceil(((hour + 1) * 3_600_000 - realNow) / 1000);
+    return json({ error: 'too_many_guests', scope: 'ip', retryAfterS }, 429, {
+      'Retry-After': String(retryAfterS),
+    });
+  }
+  const id = newGuestId();
+  const row = newCharacter(id, deps.now(id));
+  await db.run(
+    `INSERT INTO characters (id, name, look, seed, level, xp, gold, zone, window_start,
+       last_claim_at, weapon, armor, inventory, rev, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    row.id,
+    row.name,
+    row.look,
+    row.seed,
+    row.level,
+    row.xp,
+    row.gold,
+    row.zone,
+    row.window_start,
+    row.last_claim_at,
+    row.weapon,
+    row.armor,
+    row.inventory,
+    row.rev,
+    row.created_at,
+  );
+  const cookie = await signSession(keys, id, Math.floor(realNow / 1000));
+  return json({ state: publicState(row, deps.now(id)) }, 201, {
+    'Set-Cookie': sessionCookie(cookie),
+  });
+}
+
+/** Pays the unpaid window once. The body is ignored: amounts and times come from the server. */
+async function claim(c: Context, row: CharacterRow): Promise<Response> {
+  const now = c.deps.now(row.id);
+  const wait = cooldownLeft(row, now);
+  if (wait > 0) {
+    return json({ error: 'cooldown', retryAfterMs: wait, state: publicState(row, now) }, 429);
+  }
+  const { row: next, claim } = settle(row, now);
+  if (!(await c.db.saveCharacter(next))) return fail(409, 'conflict');
+  return json({ claim, state: publicState(next, now) });
+}
+
+async function changeZone(c: Context, row: CharacterRow): Promise<Response> {
+  const input = await body(c.request);
+  const zone = input?.['zone'];
+  if (typeof zone !== 'string' || !Object.hasOwn(ZONES, zone)) return fail(400, 'bad_zone');
+  const now = c.deps.now(row.id);
+  if (zone === row.zone) return json({ claim: null, state: publicState(row, now) });
+  const settled = settleBeforeChange(row, now);
+  const next = { ...settled.row, zone };
+  if (!(await c.db.saveCharacter(next))) return fail(409, 'conflict');
+  return json({ claim: settled.claim, state: publicState(next, now) });
+}
+
+async function equip(c: Context, row: CharacterRow): Promise<Response> {
+  const input = await body(c.request);
+  const slot = input?.['slot'];
+  const item = input?.['item'];
+  if (slot !== 'weapon' && slot !== 'armor') return fail(400, 'bad_slot');
+  if (item !== null && (typeof item !== 'string' || ITEMS[item]?.slot !== slot)) {
+    return fail(400, 'bad_item');
+  }
+  if (item !== null && (inventoryOf(row)[item] ?? 0) < 1) return fail(403, 'not_owned');
+  const now = c.deps.now(row.id);
+  if (row[slot] === item) return json({ claim: null, state: publicState(row, now) });
+  const settled = settleBeforeChange(row, now);
+  const next = { ...settled.row, [slot]: item };
+  if (!(await c.db.saveCharacter(next))) return fail(409, 'conflict');
+  return json({ claim: settled.claim, state: publicState(next, now) });
 }

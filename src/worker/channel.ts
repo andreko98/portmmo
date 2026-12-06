@@ -1,8 +1,184 @@
+// One channel of one zone: who is here, and emotes. Uses the WebSocket Hibernation API and has no
+// timers or alarms, so the object sleeps between events and keeps no state in memory: presence is
+// rebuilt from getWebSockets() and each socket's attachment on every event.
+//
+// Storage: the emote path never touches storage. The only write is on disconnect, and only when the
+// player sent an emote less than 3 s before leaving, so that reconnecting cannot skip the rate limit.
 import { DurableObject } from 'cloudflare:workers';
+import { EMOTES } from '../shared/content';
+import type { PlayerInfo } from './lobby';
 
-/** One channel of one zone: presence and emotes. Filled in with the channel feature. */
+export const EMOTE_COOLDOWN_MS = 3000;
+const MAX_MESSAGE_LENGTH = 64;
+const EMOTE_IDS = new Set<string>(EMOTES);
+
+interface Attachment {
+  pid: string;
+  player: PlayerInfo;
+  lastEmoteAt: number;
+}
+
+export interface PublicPlayer {
+  pid: string;
+  name: string;
+  look: number[];
+  level: number;
+  weapon: string | null;
+  armor: string | null;
+}
+
+function attachment(ws: WebSocket): Attachment | null {
+  return (ws.deserializeAttachment() as Attachment | null) ?? null;
+}
+
+function publicPlayer({ pid, player }: Attachment): PublicPlayer {
+  const { name, look, level, weapon, armor } = player;
+  return { pid, name, look, level, weapon, armor };
+}
+
+export function channelCap(env: Env): number {
+  const n = Number(env.CHANNEL_CAP);
+  return Number.isInteger(n) && n >= 1 && n <= 1000 ? n : 40;
+}
+
 export class ZoneChannel extends DurableObject<Env> {
-  override fetch(): Response {
-    return new Response('not implemented', { status: 501 });
+  /** Open sockets with their attachments (closing sockets no longer count). */
+  private members(except?: WebSocket): { ws: WebSocket; a: Attachment }[] {
+    const list: { ws: WebSocket; a: Attachment }[] = [];
+    for (const ws of this.ctx.getWebSockets()) {
+      if (ws === except || ws.readyState !== WebSocket.OPEN) continue;
+      const a = attachment(ws);
+      if (a) list.push({ ws, a });
+    }
+    return list;
+  }
+
+  private broadcast(message: object, except?: WebSocket): void {
+    const text = JSON.stringify(message);
+    for (const { ws } of this.members(except)) {
+      try {
+        ws.send(text);
+      } catch {
+        // the close handler cleans up
+      }
+    }
+  }
+
+  override fetch(request: Request): Response {
+    if (request.headers.get('Upgrade') !== 'websocket') return new Response(null, { status: 426 });
+    const player = JSON.parse(request.headers.get('x-portmmo-player') ?? 'null') as PlayerInfo;
+    const channel = JSON.parse(request.headers.get('x-portmmo-channel') ?? 'null') as {
+      zone: string;
+      n: number;
+    };
+    // Admission is one synchronous block (no await): nothing else can run in this object between
+    // the capacity check and acceptWebSocket, so two joins can never both take the last place.
+    const members = this.members();
+    const previous = members.filter(({ a }) => a.player.guestId === player.guestId);
+    if (members.length - previous.length >= channelCap(this.env)) {
+      return new Response(null, { status: 409 });
+    }
+    let lastEmoteAt = this.storedEmoteAt(player.guestId);
+    for (const { ws, a } of previous) {
+      lastEmoteAt = Math.max(lastEmoteAt, a.lastEmoteAt);
+      ws.close(4001, 'replaced');
+    }
+    const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
+    this.ctx.acceptWebSocket(server);
+    const me: Attachment = {
+      pid: crypto.randomUUID().slice(0, 8),
+      player,
+      lastEmoteAt,
+    };
+    server.serializeAttachment(me);
+
+    const usage = request.headers.get('x-portmmo-usage');
+    server.send(
+      JSON.stringify({
+        t: 'welcome',
+        zone: channel.zone,
+        ch: channel.n,
+        you: me.pid,
+        players: this.members().map(({ a }) => publicPlayer(a)),
+        ...(usage ? { usage: JSON.parse(usage) } : {}),
+      }),
+    );
+    this.broadcast({ t: 'join', p: publicPlayer(me) }, server);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  override webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void {
+    const a = attachment(ws);
+    if (!a) return;
+    if (typeof message !== 'string' || message.length > MAX_MESSAGE_LENGTH) {
+      return this.reject(ws, 'bad_message');
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(message);
+    } catch {
+      return this.reject(ws, 'bad_message');
+    }
+    const { t, id, ...rest } = (parsed && typeof parsed === 'object' ? parsed : {}) as Record<
+      string,
+      unknown
+    >;
+    if (t !== 'emote' || typeof id !== 'string' || !EMOTE_IDS.has(id) || Object.keys(rest).length) {
+      return this.reject(ws, 'bad_emote');
+    }
+    const now = Date.now();
+    const wait = a.lastEmoteAt + EMOTE_COOLDOWN_MS - now;
+    if (wait > 0) return this.reject(ws, 'rate_limited', { retryAfterMs: wait });
+    ws.serializeAttachment({ ...a, lastEmoteAt: now });
+    this.broadcast({ t: 'emote', from: a.pid, id });
+  }
+
+  override webSocketClose(ws: WebSocket, code: number): void {
+    this.leave(ws);
+    try {
+      ws.close(code === 1005 || code === 1006 ? 1000 : code, 'bye');
+    } catch {
+      // already closed
+    }
+  }
+
+  override webSocketError(ws: WebSocket): void {
+    this.leave(ws);
+  }
+
+  private leave(ws: WebSocket): void {
+    const a = attachment(ws);
+    if (!a) return;
+    if (Date.now() - a.lastEmoteAt < EMOTE_COOLDOWN_MS) this.rememberEmote(a);
+    this.broadcast({ t: 'leave', pid: a.pid }, ws);
+  }
+
+  private reject(ws: WebSocket, code: string, extra: object = {}): void {
+    ws.send(JSON.stringify({ t: 'error', code, ...extra }));
+  }
+
+  /** Last emote time of a player who left within the cooldown (0 when none). Read on join only. */
+  private storedEmoteAt(guestId: string): number {
+    try {
+      const row = this.ctx.storage.sql
+        .exec<{ at: number }>('SELECT at FROM recent_emote WHERE guest_id = ?', guestId)
+        .toArray()[0];
+      return row?.at ?? 0;
+    } catch {
+      return 0; // table not created yet: nobody left during a cooldown
+    }
+  }
+
+  private rememberEmote(a: Attachment): void {
+    const sql = this.ctx.storage.sql;
+    sql.exec(
+      'CREATE TABLE IF NOT EXISTS recent_emote (guest_id TEXT PRIMARY KEY, at INTEGER NOT NULL)',
+    );
+    sql.exec('DELETE FROM recent_emote WHERE at < ?', Date.now() - EMOTE_COOLDOWN_MS);
+    sql.exec(
+      'INSERT OR REPLACE INTO recent_emote (guest_id, at) VALUES (?, ?)',
+      a.player.guestId,
+      a.lastEmoteAt,
+    );
   }
 }

@@ -22,6 +22,8 @@
     "bindings": [{ "name": "CHANNEL", "class_name": "ZoneChannel" }],
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ZoneChannel"] }],
+  // Set with `wrangler secret put SESSION_KEYS` (production) or in .dev.vars (local, see VERIFY.md).
+  "secrets": { "required": ["SESSION_KEYS"] },
   "vars": {
     "CHANNEL_CAP": "40",
     "GUEST_LIMIT_PER_DAY": "1000",
