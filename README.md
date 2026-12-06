@@ -16,6 +16,9 @@ on a Cloudflare account yet.
   only sends choices.
 - **D1** (`migrations`): one row per character. Progress is a formula over the time since the last
   claim (capped at 12 h), so nothing runs while players are away.
+- **Changing zone or gear** first pays the progress since the last claim, but only when a claim is
+  allowed (60 s after the previous one). Within 60 s of a claim, a zone or gear change forfeits the
+  time since that claim (under a minute of progress).
 - **Durable Objects** (`ZoneChannel`): one object per channel of a zone (up to 40 players) for
   presence and emotes, using WebSocket Hibernation, with no timers or alarms.
 - **Guests only:** the server creates a random guest id and keeps it in a signed `__Host-` cookie
@@ -68,6 +71,20 @@ Everything below changes your Cloudflare account, so none of it has been done.
    ```
    Expected: `{"status":"ok","migration":"0004_flood_block.sql"}`. The first deploy also creates the
    `ZoneChannel` Durable Object class (migration `v1`, SQLite-backed, as Workers Free requires).
+5. **Check that clients cannot choose their own address.** The per-IP creation limit reads
+   `CF-Connecting-IP`. Locally a client-sent value passes through; Cloudflare's docs do not say
+   whether the edge replaces it on requests to a Worker. Send six creations with a different made-up
+   address each (this creates up to six characters):
+   ```sh
+   SITE=https://portmmo.<your-subdomain>.workers.dev
+   for i in 1 2 3 4 5 6; do
+     curl -s -o /dev/null -w "%{http_code} " -X POST -H "Origin: $SITE" \
+       -H "Content-Type: application/json" -H "CF-Connecting-IP: 203.0.113.$i" -d '{}' "$SITE/api/guest"
+   done
+   ```
+   Expected: `201 201 201 201 201 429`, because all six count as your real address. Six `201`s mean
+   the header is not replaced: then one client can create up to 1,000 characters a day (the daily
+   cap), so set a lower `GUEST_LIMIT_PER_DAY` and see "Limits against abuse" below.
 
 After the first day online, compare the dashboard's Workers, D1 and Durable Objects metrics with
 `docs/budget.md`, especially Durable Object duration, which can only be measured in production.
@@ -85,6 +102,25 @@ After the first day online, compare the dashboard's Workers, D1 and Durable Obje
 first). New cookies are signed with `k2`; cookies signed with `k1` keep working and are re-signed
 on the next visit. Remove `k1` after 30 days; cookies still signed with it then stop working.
 
+## Limits against abuse
+
+One scripted client should not be able to use up the free daily limits for everyone. In code, per
+character:
+
+- Zone, gear and shop changes: 10 at once, then 1 per minute (`429 too_many_actions`).
+- Claims: 1 per 60 s. Refused requests write nothing to D1.
+- Channel messages: 6 at once, then 1 per 3 s per socket. One more closes the socket (code 4003),
+  blocks the character from every channel for 5 minutes and resets that channel object, so the
+  other players there reconnect once.
+
+That keeps one character under about 4,634 D1 rows written a day (4.6 % of the free limit) and
+makes WebSocket messages cost about what a normal player sends. What code cannot limit is the
+**Worker request count**: every request counts, even a refused one, so one client sending refused
+requests as fast as it can (69 per second, measured locally) could use the 100,000 daily requests in
+about 24 minutes. Then Cloudflare answers "Error 1027" until 00:00 UTC. The options (a custom domain
+with a free WAF rate-limiting rule and `workers_dev: false`, the Rate Limiting binding, or accepting
+the risk), with numbers, are in `docs/budget.md`, "One client trying to use up the free limits".
+
 ## Security notes
 
 - A copied valid session cookie can be replayed by whoever has it until it expires (30 days after
@@ -95,8 +131,7 @@ on the next visit. Remove `k1` after 30 days; cookies still signed with it then 
 - State-changing requests and WebSocket upgrades must come from the game's own origin.
 - Claims, purchases and gear changes are checked on the server; the client cannot send results,
   prices or timestamps.
-- The free plan has no per-IP request limit in front of the Worker; see the risks in
-  `docs/budget.md`.
+- The free plan has no per-IP request limit in front of the Worker; see "Limits against abuse".
 
 ## Continuous integration
 

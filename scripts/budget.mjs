@@ -639,6 +639,70 @@ Not measured by the bot (from code and tests):
   never use the shared day quota (\`test/worker/session.test.ts\` "refused attempts from one IP use
   none of the day quota and write nothing").
 
+## One client trying to use up the free limits
+
+Not measured by this bot. Measured locally on 2026-12-06 with Inspector's \`x3-rate.mjs\` (one browser
+page, one request at a time, 10 s per loop) against the dev server, before (\`4913415\`) and after the
+limits below, plus \`scripts/flood-check.mjs\`. These are loopback rates: over the internet one
+sequential client is slower (about 20 requests/s at a 50 ms round trip, inferred), and parallel
+clients are faster.
+
+| One client, 10 s | Before | After |
+| --- | --- | --- |
+| Zone toggles | 481 accepted, 481 D1 rows written | 10 accepted (10 rows), then 429 \`too_many_actions\` writing 0 rows |
+| Claims inside the cooldown | 574 × 429, 0 rows written | 695 × 429, 0 rows written |
+| 3,000 emote messages queued on one socket | all 3,000 delivered and answered in 1.3 s | 6 answered, close 4003, channel reset, joins refused for 5 min |
+
+**Limits in code, per character:**
+
+- Zone, gear and shop changes: 10 at once, then 1 per minute. A refused change reads 1 row and
+  writes none (\`test/worker/limits.test.ts\`, from D1's result meta).
+- Claims: 1 per 60 s. A refused claim reads 1 row and writes none.
+- Channel messages: 6 at once, then 1 per 3 s per socket; every message counts, valid or not. One
+  more closes the socket with 4003, writes a 5-minute block to D1 (1 row) and resets the channel
+  object. While blocked, a join reads 1 row and makes no Durable Object request.
+- Why the reset: without it, a client that ignores the close frame keeps a half-open socket, and
+  every frame it sends is still delivered to the object (measured: 1,918 frames in 60 s, the
+  connection never ended). With it, the connection ends about 70-100 ms after the close and nothing
+  more arrives (\`scripts/flood-check.mjs\`). The cost: the other players in that channel are
+  disconnected and reconnect once (each reconnect is 1 Worker request, 1-2 Durable Object requests,
+  1 row read). One character can cause that at most once per 5 minutes.
+
+**What one client can still use** (bounds from the limits above; rates measured locally):
+
+| Free limit (per day) | Most one character can use | Time for one client to use all of it |
+| --- | --- | --- |
+| D1 rows written (100,000) | about 4,634: claims 1,440 + changes 1,450 + channel records 1,450 + flood blocks 288 + creation 6 | One character: never in a day (4.6 %). One IP creating 5 characters an hour: about 13.8 h (model). 1,000 characters (the daily creation cap, 200 IPs at 5 an hour): about 23 min (model) |
+| Durable Object requests (100,000) | messages: 6, then 1 per 3 s per socket; joins: 1 each | Joins one at a time: 11.7/s (measured), about 2.4 h. Every join is also a Worker request, so this limit no longer falls before the Worker one |
+| Worker requests (100,000) | not limited in code | About 24 min at 69 refused claims/s (measured); about 1.4 h at 20/s (inferred) |
+
+**Residual risk: Worker requests.** Every request that reaches the Worker counts, accepted or refused,
+so code cannot cap them. It can only make refused ones cheap: they write nothing and read at most the
+character row; 401, 403 and 404 read nothing. After the limit, "Cloudflare returns **Error 1027**"
+until midnight UTC ([limits](https://developers.cloudflare.com/workers/platform/limits/)). Options,
+none configured (each changes the account):
+
+1. **Custom domain, WAF rate limiting rule, \`workers_dev: false\`.**
+   - The Free plan allows 1 rule, counting by IP, with a 10 s period and a 10 s mitigation timeout
+     ([WAF rate limiting rules](https://developers.cloudflare.com/waf/rate-limiting-rules/)).
+   - Rules are created "for a zone", so the rule needs a custom domain.
+   - Blocked requests never reach the Worker (inferred), so they do not count.
+   - Example, 10 requests per 10 s per IP on \`/api/\`: an IP gets at most about 10 requests per
+     20 s (10 s counting, then a 10 s block), which is 43,200 a day (model). One client then needs at
+     least 3 IPs to use the whole limit. Normal play needs a few requests to start and one per
+     action.
+   - Turning off workers.dev closes the way around the rule: "It's recommended to run production
+     Workers on a Workers route or custom domain"
+     ([workers.dev](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/)).
+   - The rule cannot see WebSocket messages; the channel limits above cover those.
+2. **Workers Rate Limiting binding**
+   ([docs](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/)).
+   - The period "Must be either \`10\` or \`60\`", and "Rate limits are approximate and apply
+     separately in each Cloudflare location". Plan availability is not stated.
+   - It runs inside the Worker, so the request still counts. It would only add another cap on D1 and
+     Durable Objects, which the limits above already bound.
+3. **Accept it** for a small demo and watch the dashboard. The limits reset at 00:00 UTC.
+
 ## Storage (estimate)
 
 - D1 on Free: 500 MB per database, 5 GB per account. A character row holds about 150 bytes of
