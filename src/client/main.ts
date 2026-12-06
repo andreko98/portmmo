@@ -324,7 +324,20 @@ function setState(next: GameState): void {
   stateAt = Date.now();
   clockOffset = next.serverNow - Date.now();
   store('name', next.name);
+  showSelf(next);
   renderGame();
+}
+
+/**
+ * The own character takes the server's answer (gear, level) at once, so the next frame draws it and
+ * the fight pace follows it; the channel's look event brings the same values to everyone else.
+ */
+function showSelf(next: GameState): void {
+  const me = channel?.players.get(channel.you);
+  if (!channel || !me) return;
+  const p = { ...me, level: next.level, weapon: next.weapon, armor: next.armor };
+  channel.players.set(p.pid, p);
+  scene?.add(p, true);
 }
 
 function errorText(error: unknown): string {
@@ -490,6 +503,13 @@ function onMessage(message: ServerMessage): void {
       returning.delete(message.p.pid);
       channel?.players.set(message.p.pid, message.p);
       scene?.add(message.p);
+      break;
+    case 'look':
+      // Sent only by the server, after a saved equip; the own tab already has it from the answer.
+      if (channel?.players.has(message.p.pid)) {
+        channel.players.set(message.p.pid, message.p);
+        scene?.add(message.p, message.p.pid === channel.you);
+      }
       break;
     case 'leave':
       returning.delete(message.pid);

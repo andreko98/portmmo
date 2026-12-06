@@ -20,7 +20,7 @@ const { values } = parseArgs({
   options: {
     base: { type: 'string', default: 'http://127.0.0.1:8790' },
     // `reset`: only the channel reset and connection loss cases; `layout`: only the no-scroll case;
-    // `hunt`: only the cosmetic hunting cases (P2).
+    // `hunt`: only the cosmetic hunting cases (P2); `gear`: only gear on the character (P3).
     only: { type: 'string', default: 'all' },
   },
 });
@@ -607,8 +607,11 @@ async function rawGuest() {
   return cookie;
 }
 
-/** A player outside the browser, in the given zone's channel. */
-async function rawPlayer(zone) {
+/**
+ * A player outside the browser, in the given zone's channel. With `gear` ({ weapon, armor } shop item
+ * ids) it first earns gold (dev clock +2 h, claim), buys and equips them, so its presence shows them.
+ */
+async function rawPlayer(zone, gear = null) {
   const ip = randomIp();
   const post = (path, body, cookie) =>
     fetch(`${base}${path}`, {
@@ -626,6 +629,18 @@ async function rawPlayer(zone) {
   const { name } = (await guest.json()).state;
   const moved = await post('/api/zone', { zone }, cookie);
   if (moved.status !== 200) throw new Error(`raw player zone -> ${moved.status}`);
+  if (gear) {
+    await post('/api/dev/clock', { advanceMs: 2 * 3_600_000 }, cookie);
+    const claimed = await post('/api/claim', {}, cookie);
+    if (claimed.status !== 200) throw new Error(`raw player claim -> ${claimed.status}`);
+    for (const [slot, item] of Object.entries(gear)) {
+      const bought = await post('/api/buy', { item }, cookie);
+      const equipped = await post('/api/equip', { slot, item }, cookie);
+      if (bought.status !== 200 || equipped.status !== 200) {
+        throw new Error(`raw player gear -> ${bought.status}, ${equipped.status}`);
+      }
+    }
+  }
   const ws = new WebSocket(`${base.replace(/^http/, 'ws')}/api/ws`, {
     headers: { Origin: base, Cookie: cookie },
   });
@@ -931,8 +946,12 @@ async function hunter(browser, lang, options = {}) {
   page.on('pageerror', (e) => errors.push(e.message));
   const requests = [];
   const sent = [];
+  const received = [];
   page.on('request', (r) => requests.push(r.url()));
-  page.on('websocket', (ws) => ws.on('framesent', (f) => sent.push(String(f.payload))));
+  page.on('websocket', (ws) => {
+    ws.on('framesent', (f) => sent.push(String(f.payload)));
+    ws.on('framereceived', (f) => received.push(String(f.payload)));
+  });
   await page.goto(`${base}/?dev=1&lang=${lang}`, { waitUntil: 'networkidle' });
   await page.getByRole('button', { name: TEXT[lang].play, exact: true }).click();
   await page.locator('#dev').waitFor(); // the hook is installed with the dev clock
@@ -942,7 +961,7 @@ async function hunter(browser, lang, options = {}) {
   await page.locator('#channel', { hasText: '·' }).waitFor();
   const scene = () => page.evaluate(() => window.portmmoTest.scene());
   const events = () => page.evaluate(() => window.portmmoTest.events());
-  return { context, page, errors, requests, sent, scene, events };
+  return { context, page, errors, requests, sent, received, scene, events };
 }
 
 const kills = (events, pid) => events.filter((e) => e.t === 'death' && (!pid || e.pid === pid));
@@ -1083,12 +1102,25 @@ async function reduced(browser, lang, log) {
   }
 }
 
-/** Frame intervals at 390x844 with 4x CPU throttling and a full channel (40), and the hidden-tab pause. */
+/**
+ * Frame intervals at 390x844 with 4x CPU throttling and a full channel (40 characters, each with a
+ * weapon and an armor), and the hidden-tab pause.
+ */
 async function perf(browser, log) {
   const h = await hunter(browser, 'pt', { viewport: { width: 390, height: 844 } });
   const others = [];
   try {
-    for (let i = 0; i < 39; i++) others.push(await rawPlayer('meadow'));
+    // Every character wears a weapon and an armor (P3): 4 combinations of shop items.
+    await earnGold(h.page, 'pt');
+    for (const id of ['copper_hatchet', 'riveted_jerkin']) {
+      await buyItem(h.page, id);
+      await toggleGear(h, 'pt', id);
+    }
+    for (let i = 0; i < 39; i++) {
+      const weapon = ['oak_club', 'copper_hatchet'][i % 2];
+      const armor = ['quilted_vest', 'riveted_jerkin'][(i >> 1) % 2];
+      others.push(await rawPlayer('meadow', { weapon, armor }));
+    }
     await until(async () => (await h.scene()).actors.length === 40, 15_000, '40 characters');
     const cdp = await h.context.newCDPSession(h.page);
     // Proof that the throttle applies: the same JavaScript work, timed at 1x and at 4x.
@@ -1124,8 +1156,8 @@ async function perf(browser, log) {
     const at = (q) => sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))];
     const scene = await h.scene();
     check(
-      at(0.95) <= 33 && slowed > plain * 2.5,
-      `390x844, CPU 4x slower, ${scene.actors.length} characters and ${scene.critters.length} monsters: ${sorted.length} frames in 10 s, median ${at(0.5).toFixed(1)} ms, p95 ${at(0.95).toFixed(1)} ms, max ${sorted.at(-1).toFixed(1)} ms`,
+      at(0.95) <= 33 && slowed > plain * 2.5 && scene.actors.every((x) => x.weapon && x.armor),
+      `390x844, CPU 4x slower, ${scene.actors.length} characters (${scene.actors.filter((x) => x.weapon && x.armor).length} with weapon and armor) and ${scene.critters.length} monsters: ${sorted.length} frames in 10 s, median ${at(0.5).toFixed(1)} ms, p95 ${at(0.95).toFixed(1)} ms, max ${sorted.at(-1).toFixed(1)} ms`,
       log,
     );
     // Hidden tab. Headless Chrome never reports a page as hidden (measured: neither another tab in
@@ -1166,6 +1198,233 @@ async function perf(browser, log) {
   } finally {
     for (const o of others) o.ws.close();
     await h.context.close();
+  }
+}
+
+// ---------------------------------------------------------------- gear on the character (P3)
+
+/** The shop items the gear case buys (prices 40 and 60); a claim after +2 h pays far more. */
+const GEAR = { weapon: 'oak_club', armor: 'quilted_vest' };
+const UNEQUIP = { pt: 'Remover', en: 'Remove' };
+
+/** Gold for a browser player on the dev server: clock +2 h, then a claim (Character tab). */
+async function earnGold(page, lang) {
+  await page.locator('#tab-character').click();
+  await Promise.all([
+    page.waitForResponse((r) => new URL(r.url()).pathname === '/api/me'),
+    page.locator('#advance').click(),
+  ]);
+  const [claimed] = await Promise.all([
+    page.waitForResponse((r) => new URL(r.url()).pathname === '/api/claim'),
+    page.getByRole('button', { name: TEXT[lang].claim, exact: true }).click(),
+  ]);
+  if (claimed.status() !== 200) throw new Error(`claim -> ${claimed.status()}`);
+  return (await claimed.json()).state;
+}
+
+/** Buys a shop item through the Shop tab. */
+async function buyItem(page, id) {
+  await page.locator('#tab-shop').click();
+  const [bought] = await Promise.all([
+    page.waitForResponse((r) => new URL(r.url()).pathname === '/api/buy'),
+    page.locator(`[data-key="shop:${id}"]`).click(),
+  ]);
+  if (bought.status() !== 200) throw new Error(`buy ${id} -> ${bought.status()}`);
+}
+
+/**
+ * Clicks the item's Equip/Remove button in the Bag tab. Resolves with the server's answer and what
+ * the own scene holds at the moment the page shows that answer (the Bag button changes), which the
+ * next animation frame draws.
+ */
+async function toggleGear(h, lang, id) {
+  await h.page.locator('#tab-bag').click();
+  const requestsBefore = h.requests.length;
+  const sentBefore = h.sent.length;
+  const seen = h.page.evaluate(
+    ([key, labels]) =>
+      new Promise((done) => {
+        const button = () => document.querySelector(`[data-key="${key}"]`);
+        const start = button().textContent;
+        const observer = new MutationObserver(() => {
+          const text = button()?.textContent;
+          if (!text || text === start || !labels.includes(text)) return;
+          observer.disconnect();
+          const self = window.portmmoTest.scene().actors.find((a) => a.self);
+          done({ text, self, frames: window.portmmoTest.scene().frames });
+        });
+        observer.observe(document.getElementById('bag'), {
+          subtree: true,
+          childList: true,
+          characterData: true,
+        });
+      }),
+    [`bag:${id}`, [TEXT[lang].equip, UNEQUIP[lang]]],
+  );
+  const clickedAt = Date.now();
+  const [response] = await Promise.all([
+    h.page.waitForResponse((r) => new URL(r.url()).pathname === '/api/equip'),
+    h.page.locator(`[data-key="bag:${id}"]`).click(),
+  ]);
+  const state = (await response.json()).state;
+  const shown = await seen;
+  return {
+    status: response.status(),
+    state,
+    shown,
+    clickedAt,
+    requests: h.requests.slice(requestsBefore).map((u) => new URL(u).pathname),
+    sent: h.sent.length - sentBefore,
+  };
+}
+
+/**
+ * Resolves with Date.now() in the page when its scene shows `pid` with this weapon and armor, or
+ * with `at: null` after 5 s.
+ */
+function watchLook(h, pid, weapon, armor) {
+  return h.page.evaluate(
+    ([pid, weapon, armor]) =>
+      new Promise((done) => {
+        const end = Date.now() + 5000;
+        const tick = () => {
+          const a = window.portmmoTest.scene().actors.find((x) => x.pid === pid);
+          if (a && a.weapon === weapon && a.armor === armor)
+            done({ at: Date.now(), level: a.level });
+          else if (Date.now() > end) done({ at: null, level: a?.level });
+          else requestAnimationFrame(tick);
+        };
+        tick();
+      }),
+    [pid, weapon, armor],
+  );
+}
+
+/**
+ * Gear on the character: the own look follows the server's answer at once, a second player in the
+ * channel sees each change within 1 s (from the server's look event), a player who joins later sees
+ * the current gear, a look message forged by a client changes nothing, and the swing draws the
+ * equipped weapon. Each equip is one HTTP request and no WebSocket message from the page.
+ */
+async function gear(browser, lang, log) {
+  const a = await hunter(browser, lang);
+  const b = await hunter(browser, lang);
+  let c = null;
+  let forger = null;
+  try {
+    const self = async (h) => (await h.scene()).actors.find((x) => x.self);
+    const me = await self(a);
+    const levelled = await earnGold(a.page, lang);
+    for (const id of Object.values(GEAR)) await buyItem(a.page, id);
+    await until(async () => (await b.scene()).actors.some((x) => x.pid === me.pid), 5000, 'A on B');
+    check(
+      (await self(a)).level === levelled.level,
+      `own level follows the claim at once: ${me.level} -> ${(await self(a)).level}`,
+      log,
+    );
+
+    const delays = [];
+    const steps = [
+      ['weapon', GEAR.weapon, GEAR.weapon, null],
+      ['armor', GEAR.armor, GEAR.weapon, GEAR.armor],
+    ];
+    for (const [slot, id, weapon, armor] of steps) {
+      const onB = watchLook(b, me.pid, weapon, armor);
+      const t = await toggleGear(a, lang, id);
+      check(
+        t.status === 200 &&
+          t.state[slot] === id &&
+          t.shown.self.weapon === weapon &&
+          t.shown.self.armor === armor,
+        `equip ${id}: own character shows it when the answer is shown (scene: ${t.shown.self.weapon}, ${t.shown.self.armor}; button "${t.shown.text}")`,
+        log,
+      );
+      check(
+        t.requests.join() === '/api/equip' && t.sent === 0,
+        `equip ${id}: 1 HTTP request (${t.requests.join(', ')}), ${t.sent} WebSocket messages sent`,
+        log,
+      );
+      const seenOnB = await onB;
+      delays.push(seenOnB.at - t.clickedAt);
+      check(
+        seenOnB.at !== null && seenOnB.at - t.clickedAt <= 1000 && seenOnB.level === t.state.level,
+        `equip ${id}: the second player sees it ${seenOnB.at - t.clickedAt} ms after the click (level ${seenOnB.level})`,
+        log,
+      );
+    }
+
+    // The swing draws the equipped weapon (P2 attack animation).
+    await until(
+      async () =>
+        (await a.events()).some(
+          (e) => e.t === 'attack' && e.pid === me.pid && e.weapon === GEAR.weapon,
+        ),
+      25_000,
+      'an attack with the equipped weapon',
+    );
+    log.push(`ok   the own swings draw the equipped weapon (${GEAR.weapon})`);
+
+    c = await hunter(browser, lang);
+    await until(async () => (await c.scene()).actors.some((x) => x.pid === me.pid), 5000, 'A on C');
+    const onC = (await c.scene()).actors.find((x) => x.pid === me.pid);
+    check(
+      onC.weapon === GEAR.weapon && onC.armor === GEAR.armor,
+      `a player who joins later sees the current gear (${onC.weapon}, ${onC.armor})`,
+      log,
+    );
+
+    // A client cannot set its own look: forged messages from a raw client in the same channel.
+    forger = await rawPlayer('meadow');
+    await until(
+      async () => (await b.scene()).actors.some((x) => x.pid === forger.pid),
+      5000,
+      'forger on B',
+    );
+    const errors = [];
+    forger.ws.onmessage = (e) => {
+      const m = JSON.parse(e.data);
+      if (m.t === 'error') errors.push(m.code);
+    };
+    const looksOnB = () =>
+      b.received.map((f) => JSON.parse(f)).filter((m) => m.t === 'look' && m.p.pid === forger.pid)
+        .length;
+    for (const forged of [
+      { t: 'look', weapon: 'mole_claw', armor: 'ashweave_coat' },
+      { t: 'look', p: { weapon: 'mole_claw' } },
+      { t: 'emote', id: 'wave', weapon: 'mole_claw' },
+    ]) {
+      forger.ws.send(JSON.stringify(forged));
+    }
+    await until(async () => errors.length === 3, 3000, 'three refusals');
+    await sleep(500);
+    const forgerOnB = (await b.scene()).actors.find((x) => x.pid === forger.pid);
+    check(
+      looksOnB() === 0 && forgerOnB.weapon === null && forgerOnB.armor === null,
+      `a forged look from a client is refused (${errors.join(', ')}) and changes nothing on another screen`,
+      log,
+    );
+
+    const t = await toggleGear(a, lang, GEAR.weapon);
+    const onB = await watchLook(b, me.pid, null, GEAR.armor);
+    check(
+      t.status === 200 && t.state.weapon === null && t.shown.self.weapon === null,
+      `remove ${GEAR.weapon}: own character shows it at once; the second player ${onB.at - t.clickedAt} ms later`,
+      log,
+    );
+    check(
+      onB.at !== null && onB.at - t.clickedAt <= 1000,
+      `every change reached the second player within 1 s (${[...delays, onB.at - t.clickedAt].join(', ')} ms)`,
+      log,
+    );
+    await a.page.screenshot({ path: join(out, `gear-${lang}.png`) });
+    check(
+      [a, b, c].every((h) => h.errors.length === 0),
+      `no page errors (${[a, b, c].flatMap((h) => h.errors).join('; ')})`,
+      log,
+    );
+  } finally {
+    forger?.ws.close();
+    for (const h of [a, b, c]) await h?.context.close();
   }
 }
 
@@ -1343,9 +1602,11 @@ const huntCases = [
   ['reduced-en', (b, log) => reduced(b, 'en', log)],
   ['perf-390', (b, log) => perf(b, log)],
 ];
+const gearCases = ['pt', 'en'].map((lang) => [`gear-${lang}`, (b, log) => gear(b, lang, log)]);
 const cases = [
   ...(values.only === 'all' ? [['keyboard-en-1280', keyboard]] : []),
   ...(values.only === 'all' || values.only === 'hunt' ? huntCases : []),
+  ...(values.only === 'all' || values.only === 'gear' ? gearCases : []),
   ...(values.only === 'all' || values.only === 'layout'
     ? ['pt', 'en'].map((lang) => [`layout-${lang}`, (b, log) => layout(b, lang, log)])
     : []),

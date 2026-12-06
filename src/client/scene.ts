@@ -13,6 +13,7 @@
 import type { PublicPlayer } from '../shared/api';
 import { PALETTE, ZONES, type Monster } from '../shared/content';
 import { fightPlan, stats, type FightPlan } from '../shared/progress';
+import { ARMOR_ART, WEAPON_ART } from './gear';
 
 const BUBBLE_MS = 4000;
 const WORLD_W = 800;
@@ -41,7 +42,17 @@ const KIND: Record<string, Kind> = { moss_hopper: 'hopper', cinder_mole: 'mole',
 
 /** What the e2e test hook sees (dev server only, see main.ts). */
 export type SceneEvent =
-  | { t: 'attack'; zone: string; pid: string; monster: number; hit: number; of: number; at: number }
+  | {
+      t: 'attack';
+      zone: string;
+      pid: string;
+      monster: number;
+      hit: number;
+      of: number;
+      /** The weapon drawn in this swing (the equipped one). */
+      weapon: string | null;
+      at: number;
+    }
   | { t: 'death'; zone: string; pid: string; monster: number; x: number; y: number; at: number }
   | {
       t: 'respawn';
@@ -229,6 +240,9 @@ export class Scene {
         x: a.x,
         y: a.y,
         phase: a.fight?.phase ?? 'idle',
+        level: a.player.level,
+        weapon: a.player.weapon,
+        armor: a.player.armor,
       })),
       critters: this.critters.map((c) => ({ id: c.id, x: c.x, y: c.y, alive: c.alive })),
     };
@@ -440,6 +454,7 @@ export class Scene {
           monster: target.id,
           hit: f.hit,
           of: plan.hits,
+          weapon: a.player.weapon,
           at: time,
         });
         if (f.hit === plan.hits) {
@@ -768,15 +783,19 @@ export class Scene {
     ctx.translate(x + (swing >= 0 ? a.face * 3 : 0), y);
     ctx.scale(a.face, 1);
     const stride = a.moving ? Math.sin(time / 90) * 3 : 0;
-    // legs, tunic (armor tints it darker), head, hair, eyes
+    // legs, tunic, armor (src/client/gear.ts), head, hair, eyes
     ctx.fillStyle = '#2d2a26';
     ctx.fillRect(-6, -10 + stride, 4, 11 - stride);
     ctx.fillRect(2, -10 - stride, 4, 11 + stride);
     ctx.fillStyle = PALETTE.tunic[tunic] ?? PALETTE.tunic[0];
     ctx.fillRect(-9, -30, 18, 21);
     if (a.player.armor) {
-      ctx.fillStyle = 'rgba(40,40,40,0.35)';
-      ctx.fillRect(-9, -30, 18, 9);
+      const armor = ARMOR_ART[a.player.armor];
+      if (armor) armor(ctx);
+      else {
+        ctx.fillStyle = 'rgba(40,40,40,0.35)';
+        ctx.fillRect(-9, -30, 18, 9);
+      }
     }
     ctx.fillStyle = PALETTE.skin[skin] ?? PALETTE.skin[0];
     ctx.beginPath();
@@ -789,18 +808,22 @@ export class Scene {
     ctx.fillStyle = '#1b1b1b';
     ctx.fillRect(1, -39, 2, 2);
     ctx.fillRect(5, -39, 2, 2);
-    // weapon (or fist): raised, then swung down through the swing
+    // the equipped weapon (or the fist): raised, then swung down through the swing
     const angle = swing >= 0 ? -1.3 + swing * 2.2 : -1.1;
     ctx.save();
     ctx.translate(9, -22);
     ctx.rotate(angle);
     if (a.player.weapon) {
-      ctx.strokeStyle = '#d9d9d9';
-      ctx.lineWidth = 3;
-      ctx.beginPath();
-      ctx.moveTo(0, 0);
-      ctx.lineTo(16, 0);
-      ctx.stroke();
+      const weapon = WEAPON_ART[a.player.weapon];
+      if (weapon) weapon(ctx);
+      else {
+        ctx.strokeStyle = '#d9d9d9';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(0, 0);
+        ctx.lineTo(16, 0);
+        ctx.stroke();
+      }
     }
     ctx.fillStyle = PALETTE.skin[skin] ?? PALETTE.skin[0];
     ctx.fillRect(-2, -2, 5, 5);

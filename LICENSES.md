@@ -4,11 +4,11 @@
 
 Nothing from third parties. The page (`dist/client`) contains only this project's code:
 
-| What                          | Source                                            | License       |
-| ----------------------------- | ------------------------------------------------- | ------------- |
-| HTML, CSS and JavaScript      | `src/client`, `src/shared` (written for PortMMO)  | Project's own |
-| Characters, monsters, scenes  | Drawn in code on a canvas (`src/client/scene.ts`) | Project's own |
-| Names, texts and translations | `src/client/i18n.ts` (written for PortMMO)        | Project's own |
+| What                                                     | Source                                                                  | License       |
+| -------------------------------------------------------- | ----------------------------------------------------------------------- | ------------- |
+| HTML, CSS and JavaScript                                 | `src/client`, `src/shared` (written for PortMMO)                        | Project's own |
+| Characters, monsters, scenes, equipment on the character | Drawn in code on a canvas (`src/client/scene.ts`, `src/client/gear.ts`) | Project's own |
+| Names, texts and translations                            | `src/client/i18n.ts` (written for PortMMO)                              | Project's own |
 
 - No image, font, sound or script files are shipped or loaded from other sites.
 - Text uses the visitor's system fonts (`system-ui`, Segoe UI, Roboto). Emoji in emotes are
