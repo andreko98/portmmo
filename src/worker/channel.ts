@@ -9,6 +9,15 @@ import { EMOTES } from '../shared/content';
 import type { PlayerInfo } from './lobby';
 
 export const EMOTE_COOLDOWN_MS = 3000;
+
+/** The only SQL this object runs (exported so the budget test measures the same statements). */
+export const RECENT_EMOTE_SQL = {
+  select: 'SELECT at FROM recent_emote WHERE guest_id = ?',
+  create:
+    'CREATE TABLE IF NOT EXISTS recent_emote (guest_id TEXT PRIMARY KEY, at INTEGER NOT NULL)',
+  prune: 'DELETE FROM recent_emote WHERE at < ?',
+  upsert: 'INSERT OR REPLACE INTO recent_emote (guest_id, at) VALUES (?, ?)',
+};
 const MAX_MESSAGE_LENGTH = 64;
 const EMOTE_IDS = new Set<string>(EMOTES);
 
@@ -161,7 +170,7 @@ export class ZoneChannel extends DurableObject<Env> {
   private storedEmoteAt(guestId: string): number {
     try {
       const row = this.ctx.storage.sql
-        .exec<{ at: number }>('SELECT at FROM recent_emote WHERE guest_id = ?', guestId)
+        .exec<{ at: number }>(RECENT_EMOTE_SQL.select, guestId)
         .toArray()[0];
       return row?.at ?? 0;
     } catch {
@@ -171,14 +180,8 @@ export class ZoneChannel extends DurableObject<Env> {
 
   private rememberEmote(a: Attachment): void {
     const sql = this.ctx.storage.sql;
-    sql.exec(
-      'CREATE TABLE IF NOT EXISTS recent_emote (guest_id TEXT PRIMARY KEY, at INTEGER NOT NULL)',
-    );
-    sql.exec('DELETE FROM recent_emote WHERE at < ?', Date.now() - EMOTE_COOLDOWN_MS);
-    sql.exec(
-      'INSERT OR REPLACE INTO recent_emote (guest_id, at) VALUES (?, ?)',
-      a.player.guestId,
-      a.lastEmoteAt,
-    );
+    sql.exec(RECENT_EMOTE_SQL.create);
+    sql.exec(RECENT_EMOTE_SQL.prune, Date.now() - EMOTE_COOLDOWN_MS);
+    sql.exec(RECENT_EMOTE_SQL.upsert, a.player.guestId, a.lastEmoteAt);
   }
 }
