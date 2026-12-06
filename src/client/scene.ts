@@ -78,12 +78,19 @@ export class Scene {
     this.draw(performance.now());
   }
 
+  /** Shows exactly these players; one already shown keeps its place (public ids are stable). */
   setPlayers(players: PublicPlayer[], selfPid: string): void {
-    this.actors.clear();
+    const shown = new Set(players.map((p) => p.pid));
+    for (const pid of this.actors.keys()) if (!shown.has(pid)) this.actors.delete(pid);
     for (const player of players) this.add(player, player.pid === selfPid);
   }
 
   add(player: PublicPlayer, self = false): void {
+    const actor = this.actors.get(player.pid);
+    if (actor) {
+      Object.assign(actor, { player, self });
+      return;
+    }
     const random = seeded(player.pid);
     const x = 60 + random() * 680;
     const y = 200 + random() * 130;

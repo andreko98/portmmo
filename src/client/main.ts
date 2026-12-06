@@ -45,6 +45,12 @@ let channel: { n: number; players: Map<string, PublicPlayer>; you: string } | nu
 let socket: WebSocket | null = null;
 let socketZone = '';
 let retry = 0;
+/** After a channel reset (close 4004): rejoining quietly, until the welcome arrives. */
+let rejoining = false;
+/** Players from before a reset who have not rejoined yet; they stay listed for RETURN_GRACE_MS. */
+let returning = new Set<string>();
+let returningTimer = 0;
+const RETURN_GRACE_MS = 5000;
 let emoteLockedUntil = 0;
 let scene: Scene | null = null;
 
@@ -365,14 +371,15 @@ function sendEmote(id: EmoteId): void {
 
 // ---------------------------------------------------------------- channel connection
 
-function connect(): void {
+function connect(quiet = false): void {
   if (!state) return;
   if (socket) {
     socket.onclose = null;
     socket.close(1000, 'moving');
   }
   socketZone = state.zone;
-  text('channel', s.connecting);
+  rejoining = quiet;
+  if (!quiet) text('channel', s.connecting);
   const ws = new WebSocket(
     `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/ws`,
   );
@@ -390,6 +397,13 @@ function connect(): void {
       text('channel', s.flooded); // too many messages: the server refuses joins for 5 min
       return;
     }
+    // 4004: the server reset the channel because another player was cut off. Rejoin at once and
+    // quietly; the list stays until the new welcome. A rejoin that fails falls through to below.
+    if (event.code === 4004 && !rejoining) {
+      connect(true);
+      return;
+    }
+    rejoining = false;
     text('channel', s.reconnecting);
     const delay = Math.min(30_000, 1000 * 2 ** retry++);
     window.setTimeout(() => {
@@ -400,21 +414,33 @@ function connect(): void {
 
 function onMessage(message: ServerMessage): void {
   switch (message.t) {
-    case 'welcome':
+    case 'welcome': {
       retry = 0;
-      channel = {
-        n: message.ch,
-        you: message.you,
-        players: new Map(message.players.map((p) => [p.pid, p])),
-      };
-      scene?.setZone(message.zone);
-      scene?.setPlayers(message.players, message.you);
+      const players = new Map(message.players.map((p) => [p.pid, p]));
+      // After a reset, the players who were here and have not rejoined yet stay listed for a moment,
+      // so the list does not shrink while everyone reconnects.
+      const before = rejoining && channel?.n === message.ch ? channel.players : null;
+      rejoining = false;
+      window.clearTimeout(returningTimer);
+      returning = new Set();
+      for (const [pid, p] of before ?? []) {
+        if (players.has(pid)) continue;
+        players.set(pid, p);
+        returning.add(pid);
+      }
+      if (returning.size) returningTimer = window.setTimeout(forgetReturning, RETURN_GRACE_MS);
+      channel = { n: message.ch, you: message.you, players };
+      if (!before) scene?.setZone(message.zone);
+      scene?.setPlayers([...players.values()], message.you);
       break;
+    }
     case 'join':
+      returning.delete(message.p.pid);
       channel?.players.set(message.p.pid, message.p);
       scene?.add(message.p);
       break;
     case 'leave':
+      returning.delete(message.pid);
       channel?.players.delete(message.pid);
       scene?.remove(message.pid);
       break;
@@ -427,6 +453,16 @@ function onMessage(message: ServerMessage): void {
       status(s.errors[message.code] ?? s.errors['generic']!);
       break;
   }
+  renderChannel();
+}
+
+/** Players from before a reset who did not rejoin within the grace time have left. */
+function forgetReturning(): void {
+  for (const pid of returning) {
+    channel?.players.delete(pid);
+    scene?.remove(pid);
+  }
+  returning = new Set();
   renderChannel();
 }
 

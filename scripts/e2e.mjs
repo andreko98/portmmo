@@ -1,17 +1,26 @@
 // Browser flow (brief item 3) against a running dev server (`npm run launch`), in PT and EN at 1280
 // and 390 px: new guest -> generated name -> zone -> dev clock +2 h -> claim -> numbers rise as the
 // server says -> claiming again pays nothing -> equip changes stats -> shop purchase -> second zone ->
-// emote round trip -> reload keeps the state. Screenshots and a JSON log go to artifacts/e2e.
+// emote round trip -> reload keeps the state. Then, in PT and EN: a channel reset caused by a
+// flooding raw client is invisible to the other players, and a real loss is still reported.
+// Screenshots and a JSON log go to artifacts/e2e.
 //
-//   CHROME_PATH=<chrome.exe> node scripts/e2e.mjs [--base http://127.0.0.1:8790]
-/* global document, getComputedStyle -- used inside page.evaluate callbacks, which run in the page */
+//   CHROME_PATH=<chrome.exe> node scripts/e2e.mjs [--base http://127.0.0.1:8790] [--only reset]
+/* global document, getComputedStyle, window, MutationObserver -- used inside page.evaluate
+   callbacks, which run in the page */
+import { randomBytes } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
 import { chromium } from 'playwright-core';
 
 const { values } = parseArgs({
-  options: { base: { type: 'string', default: 'http://127.0.0.1:8790' } },
+  options: {
+    base: { type: 'string', default: 'http://127.0.0.1:8790' },
+    // `reset`: only the channel reset and connection loss cases.
+    only: { type: 'string', default: 'all' },
+  },
 });
 const base = values.base;
 const out = resolve(import.meta.dirname, '..', 'artifacts', 'e2e');
@@ -24,6 +33,9 @@ if (!executablePath) {
 
 const ZONE = { pt: 'Campina Orvalhada', en: 'Dewy Meadow' };
 const RIDGE = { pt: 'Encosta das Cinzas', en: 'Ash Ridge' };
+/** The client's lost-connection and connecting texts (src/client/i18n.ts). */
+const LOST = { pt: 'Sem conexão com o canal', en: 'Lost the channel connection' };
+const CONNECTING = { pt: 'Conectando', en: 'Connecting' };
 const TEXT = {
   pt: {
     play: 'Jogar',
@@ -423,10 +435,298 @@ async function keyboard(browser, log) {
   await context.close();
 }
 
+// ---------------------------------------------------------------- channel reset (P0)
+
+const randomIp = () =>
+  `198.18.${Math.floor(Math.random() * 250)}.${Math.floor(Math.random() * 250)}`;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * A browser player in its own context. The page records every text of the channel line and the size
+ * of the player list (MutationObserver), so a change that lasts one frame is still seen.
+ */
+async function browserPlayer(browser, lang, route) {
+  const context = await browser.newContext({
+    viewport: { width: 1280, height: 900 },
+    // Local only: the dev server passes this header through, so each player is its own address for
+    // the per-IP creation limit. Production refuses a client-sent value (README, deploy step 5).
+    extraHTTPHeaders: { 'CF-Connecting-IP': randomIp() },
+  });
+  if (route) await context.routeWebSocket(/\/api\/ws$/, route);
+  const page = await context.newPage();
+  const errors = [];
+  page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
+  page.on('pageerror', (e) => errors.push(e.message));
+  const sockets = [];
+  page.on('websocket', (ws) => {
+    const s = { welcomes: [] };
+    sockets.push(s);
+    ws.on('framereceived', (f) => {
+      const m = JSON.parse(String(f.payload));
+      if (m.t === 'welcome') s.welcomes.push(m);
+    });
+  });
+  await page.goto(`${base}/?lang=${lang}`, { waitUntil: 'networkidle' });
+  await page.getByRole('button', { name: TEXT[lang].play, exact: true }).click();
+  // The list is for screen readers only (visually hidden): wait for the item, not for visibility.
+  await page.locator('#players li').first().waitFor({ state: 'attached' });
+  await page.evaluate(() => {
+    const line = document.getElementById('channel');
+    const list = document.getElementById('players');
+    const log = (window.channelLog = []);
+    const record = () => log.push({ text: line.textContent, n: list.children.length });
+    record();
+    new MutationObserver(record).observe(line, {
+      childList: true,
+      characterData: true,
+      subtree: true,
+    });
+    new MutationObserver(record).observe(list, { childList: true });
+  });
+  const count = () => page.locator('#players li').count();
+  const channelLog = () => page.evaluate(() => window.channelLog);
+  const mark = (label) => page.evaluate((l) => window.channelLog.push({ mark: l }), label);
+  return { context, page, errors, sockets, count, channelLog, mark };
+}
+
+async function until(condition, ms, what) {
+  for (let waited = 0; waited < ms; waited += 100) {
+    if (await condition()) return;
+    await sleep(100);
+  }
+  throw new Error(`timed out after ${ms} ms waiting for ${what}`);
+}
+
+/** A new guest's cookie, created outside the browser. */
+async function rawGuest() {
+  const guest = await fetch(`${base}/api/guest`, {
+    method: 'POST',
+    headers: { Origin: base, 'Content-Type': 'application/json', 'CF-Connecting-IP': randomIp() },
+    body: '{}',
+  });
+  const cookie = /__Host-pm=[^;]+/.exec(guest.headers.get('set-cookie') ?? '')?.[0];
+  if (!cookie) throw new Error(`guest -> ${guest.status}`);
+  return cookie;
+}
+
+/**
+ * A player outside the browser that rejoins only 2.5 s after a reset (like a slow connection). The
+ * browser pages must keep it listed meanwhile, although their own welcome arrives first.
+ */
+async function slowPlayer() {
+  const cookie = await rawGuest();
+  const player = { closes: [], ws: null, stop: false };
+  const open = () =>
+    new Promise((resolve) => {
+      const ws = new WebSocket(`${base.replace(/^http/, 'ws')}/api/ws`, {
+        headers: { Origin: base, Cookie: cookie },
+      });
+      ws.onmessage = (e) => JSON.parse(e.data).t === 'welcome' && resolve();
+      ws.onclose = (e) => {
+        player.closes.push(e.code);
+        if (e.code === 4004 && !player.stop) setTimeout(open, 2500);
+      };
+      player.ws = ws;
+    });
+  await open();
+  return player;
+}
+
+/** A raw WebSocket client that ignores the server's close frame (like scripts/flood-check.mjs). */
+async function rawFlooder() {
+  const cookie = await rawGuest();
+  const url = new URL(`${base}/api/ws`);
+  const upgrade = () =>
+    new Promise((done) => {
+      const req = http.request({
+        host: url.hostname,
+        port: url.port,
+        path: url.pathname,
+        headers: {
+          Origin: base,
+          Cookie: cookie,
+          Connection: 'Upgrade',
+          Upgrade: 'websocket',
+          'Sec-WebSocket-Version': '13',
+          'Sec-WebSocket-Key': randomBytes(16).toString('base64'),
+        },
+      });
+      req.on('upgrade', (_res, socket) => done({ status: 101, socket }));
+      req.on('response', (res) => {
+        let body = '';
+        res.on('data', (d) => (body += d));
+        res.on('end', () => done({ status: res.statusCode, body }));
+      });
+      req.end();
+    });
+  const joined = await upgrade();
+  if (joined.status !== 101) throw new Error(`flooder join -> ${joined.status}`);
+  const flooder = { socket: joined.socket, closeCode: null, upgrade };
+  joined.socket.on('data', (buf) => {
+    const i = buf.indexOf(0x88);
+    if (i >= 0 && flooder.closeCode === null && i + 3 < buf.length) {
+      flooder.closeCode = buf.readUInt16BE(i + 2);
+    }
+  });
+  joined.socket.on('error', () => {});
+  flooder.flood = (n) => {
+    for (let k = 0; k < n; k++) {
+      const payload = Buffer.from('{"t":"emote","id":"wave"}');
+      const mask = randomBytes(4);
+      joined.socket.write(
+        Buffer.concat([
+          Buffer.from([0x81, 0x80 | payload.length]),
+          mask,
+          Buffer.from(payload.map((b, j) => b ^ mask[j % 4])),
+        ]),
+      );
+    }
+  };
+  return flooder;
+}
+
+/**
+ * Two browser players and a raw flooder in one channel. The flooder is cut off (4003) and the channel
+ * resets (4004 to the others): the browser players must rejoin without the lost-connection text,
+ * their player list must never shrink below the two of them, and they must end in the same channel.
+ */
+async function reset(browser, lang, log) {
+  const players = [await browserPlayer(browser, lang), await browserPlayer(browser, lang)];
+  const slow = await slowPlayer();
+  try {
+    await resetWith(players, slow, log, lang);
+  } finally {
+    slow.stop = true;
+    slow.ws.close();
+    for (const p of players) await p.context.close();
+  }
+}
+
+async function resetWith(players, slow, log, lang) {
+  const counts = () => Promise.all(players.map((p) => p.count()));
+  const same = async (n) => (await counts()).every((c) => c === n);
+  // Both pages list each other and the slow player (and anyone else already here): n players.
+  await until(
+    async () => (await counts())[1] >= 3 && (await same((await counts())[1])),
+    5000,
+    'both pages listing each other and the slow player',
+  );
+  const n = (await counts())[0];
+  const flooder = await rawFlooder();
+  await until(() => same(n + 1), 5000, 'the flooder listed in both pages');
+  const before = await Promise.all(players.map((p) => p.page.locator('#channel').textContent()));
+  check(before[0] === before[1], `both in "${before[0]}" with the flooder`, log);
+  for (const p of players) await p.mark('flood');
+  flooder.flood(50);
+  await until(
+    () => players.every((p) => p.sockets.length === 2 && p.sockets[1].welcomes.length),
+    10_000,
+    'both pages rejoined',
+  );
+  await until(() => same(n), 10_000, `both pages listing ${n} again`);
+  await until(
+    () => slow.closes.length === 1 && slow.ws.readyState === 1,
+    5000,
+    'the slow player back',
+  );
+  check(slow.closes[0] === 4004, `the slow player got 4004 and rejoined after 2.5 s`, log);
+  await sleep(1500); // a late change to the list or the line would still be recorded
+  check(flooder.closeCode === 4003, `the flooder got 4003 (got ${flooder.closeCode})`, log);
+  const rejoin = await flooder.upgrade();
+  rejoin.socket?.destroy();
+  flooder.socket.destroy();
+  check(
+    rejoin.status === 429 && /"blocked"/.test(rejoin.body ?? ''),
+    `the flooder is blocked: rejoin -> ${rejoin.status}`,
+    log,
+  );
+  for (const [i, p] of players.entries()) {
+    const entries = await p.channelLog();
+    const after = entries.slice(entries.findIndex((e) => e.mark === 'flood') + 1);
+    const texts = [...new Set(after.map((e) => e.text).filter(Boolean))];
+    const sizes = after.map((e) => e.n).filter((size) => size !== undefined);
+    log.push(`     player ${i + 1} channel line during the reset: ${JSON.stringify(texts)}`);
+    log.push(`     player ${i + 1} list sizes during the reset: ${JSON.stringify(sizes)}`);
+    check(
+      !texts.some((x) => x.includes(LOST[lang])),
+      `player ${i + 1}: no "${LOST[lang]}…" during the reset`,
+      log,
+    );
+    check(
+      !texts.some((x) => x.includes(CONNECTING[lang])),
+      `player ${i + 1}: no "${CONNECTING[lang]}…" either`,
+      log,
+    );
+    check(
+      Math.min(...sizes) >= n,
+      `player ${i + 1}: the list never dropped below the ${n} players besides the flooder (min ${Math.min(...sizes)})`,
+      log,
+    );
+    const [first, second] = p.sockets.map((s) => s.welcomes[0]);
+    check(
+      second.zone === first.zone && second.ch === first.ch && second.you === first.you,
+      `player ${i + 1}: rejoined ${second.zone} channel ${second.ch} with the same public id`,
+      log,
+    );
+    check(
+      (await p.page.locator('#channel').textContent()) ===
+        before[0].replace(`· ${n + 1} `, `· ${n} `),
+      `player ${i + 1}: channel line "${await p.page.locator('#channel').textContent()}"`,
+      log,
+    );
+    check(
+      p.errors.length === 0,
+      `player ${i + 1}: no console errors (${p.errors.join(' | ')})`,
+      log,
+    );
+  }
+  await players[0].page.screenshot({ path: join(out, `reset-${lang}.png`) });
+}
+
+/**
+ * A real loss is still reported. Chrome's offline mode does not end an open WebSocket (measured), so
+ * the page's WebSocket is routed through Playwright: the "server" closes it with 1006 and refuses
+ * every reconnect until it is back.
+ */
+async function outage(browser, lang, log) {
+  let down = false;
+  let refused = 0;
+  const live = [];
+  const player = await browserPlayer(browser, lang, (ws) => {
+    if (down) {
+      refused++;
+      ws.close({ code: 1006 });
+      return;
+    }
+    ws.connectToServer();
+    live.push(ws);
+  });
+  try {
+    down = true;
+    for (const ws of live) ws.close({ code: 1006 });
+    await until(async () => refused >= 2, 10_000, 'two refused reconnects');
+    const during = await player.page.locator('#channel').textContent();
+    check(
+      during.includes(LOST[lang]),
+      `outage: after ${refused} refused reconnects the line says "${during}"`,
+      log,
+    );
+    down = false;
+    await until(
+      async () => /· \d+ /.test(await player.page.locator('#channel').textContent()),
+      20_000,
+      'the channel line to come back',
+    );
+    check(true, `back online: "${await player.page.locator('#channel').textContent()}"`, log);
+  } finally {
+    await player.context.close();
+  }
+}
+
 const browser = await chromium.launch({ executablePath });
 const results = {};
 let failed = false;
-for (const lang of ['pt', 'en']) {
+for (const lang of values.only === 'reset' ? [] : ['pt', 'en']) {
   for (const width of [1280, 390]) {
     const tag = `${lang}-${width}`;
     const log = (results[tag] = []);
@@ -439,15 +739,22 @@ for (const lang of ['pt', 'en']) {
     console.log(`== ${tag}\n${log.join('\n')}`);
   }
 }
-{
-  const log = (results['keyboard-en-1280'] = []);
+const cases = [
+  ...(values.only === 'reset' ? [] : [['keyboard-en-1280', keyboard]]),
+  ...['pt', 'en'].flatMap((lang) => [
+    [`reset-${lang}`, (b, log) => reset(b, lang, log)],
+    [`outage-${lang}`, (b, log) => outage(b, lang, log)],
+  ]),
+];
+for (const [tag, play] of cases) {
+  const log = (results[tag] = []);
   try {
-    await keyboard(browser, log);
+    await play(browser, log);
   } catch (error) {
     failed = true;
     if (!log.at(-1)?.startsWith('FAIL')) log.push(`FAIL ${error.message}`);
   }
-  console.log(`== keyboard-en-1280\n${log.join('\n')}`);
+  console.log(`== ${tag}\n${log.join('\n')}`);
 }
 await browser.close();
 writeFileSync(join(out, 'e2e.json'), JSON.stringify(results, null, 2));
