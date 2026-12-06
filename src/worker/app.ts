@@ -1,4 +1,5 @@
-import { ITEMS, ZONES } from '../shared/content';
+import { ITEMS, SHOP, ZONES } from '../shared/content';
+import { MAX_STACK } from '../shared/progress';
 import { Db, type CharacterRow } from './db';
 import {
   cooldownLeft,
@@ -79,6 +80,8 @@ async function route(request: Request, env: Env, deps: Deps, db: Db): Promise<Re
       return withCharacter(c, (row) => changeZone(c, row));
     case 'POST /api/equip':
       return withCharacter(c, (row) => equip(c, row));
+    case 'POST /api/buy':
+      return withCharacter(c, (row) => buy(c, row));
     case 'GET /api/ws':
       return withCharacter(c, (row) => joinChannel(request, env, row, db.usage, deps.reportUsage));
   }
@@ -226,9 +229,29 @@ async function changeZone(c: Context, row: CharacterRow): Promise<Response> {
   const now = c.deps.now(row.id);
   if (zone === row.zone) return json({ claim: null, state: publicState(row, now) });
   const settled = settleBeforeChange(row, now);
+  // The level after paying pending progress counts; when it is too low nothing is saved.
+  const minLevel = ZONES[zone]!.minLevel;
+  if (settled.row.level < minLevel) return fail(403, 'level_too_low', { minLevel });
   const next = { ...settled.row, zone };
   if (!(await c.db.saveCharacter(next))) return fail(409, 'conflict');
   return json({ claim: settled.claim, state: publicState(next, now) });
+}
+
+/** Buys one item from the fixed shop list. Price and count come from the server, never the body. */
+async function buy(c: Context, row: CharacterRow): Promise<Response> {
+  const input = await body(c.request);
+  const item = input?.['item'];
+  if (typeof item !== 'string' || !Object.hasOwn(SHOP, item)) return fail(400, 'bad_item');
+  const price = SHOP[item]!;
+  if (row.gold < price) return fail(403, 'not_enough_gold', { price });
+  const inventory = inventoryOf(row);
+  const owned = inventory[item] ?? 0;
+  if (owned >= MAX_STACK) return fail(409, 'stack_full');
+  inventory[item] = owned + 1;
+  const next = { ...row, gold: row.gold - price, inventory: JSON.stringify(inventory) };
+  // Conditional on rev: two purchases racing for the same gold cannot both be saved.
+  if (!(await c.db.saveCharacter(next))) return fail(409, 'conflict');
+  return json({ claim: null, state: publicState(next, c.deps.now(row.id)) });
 }
 
 async function equip(c: Context, row: CharacterRow): Promise<Response> {

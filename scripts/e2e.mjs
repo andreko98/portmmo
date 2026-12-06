@@ -1,7 +1,7 @@
 // Browser flow (brief item 3) against a running dev server (`npm run launch`), in PT and EN at 1280
 // and 390 px: new guest -> generated name -> zone -> dev clock +2 h -> claim -> numbers rise as the
-// server says -> claiming again pays nothing -> equip changes stats -> shop purchase (when the shop
-// exists) -> emote round trip -> reload keeps the state. Screenshots and a JSON log go to artifacts/e2e.
+// server says -> claiming again pays nothing -> equip changes stats -> shop purchase -> second zone ->
+// emote round trip -> reload keeps the state. Screenshots and a JSON log go to artifacts/e2e.
 //
 //   CHROME_PATH=<chrome.exe> node scripts/e2e.mjs [--base http://127.0.0.1:8790]
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -22,6 +22,7 @@ if (!executablePath) {
 }
 
 const ZONE = { pt: 'Campina Orvalhada', en: 'Dewy Meadow' };
+const RIDGE = { pt: 'Encosta das Cinzas', en: 'Ash Ridge' };
 const TEXT = {
   pt: {
     play: 'Jogar',
@@ -229,34 +230,54 @@ async function run(browser, lang, width, log) {
     log,
   );
 
-  let goldBeforeReload = equip.body.state.gold;
-  if (await page.locator('#shop-card').isVisible()) {
-    const buy = await json('/api/buy', () =>
-      page
-        .locator('#shop')
-        .getByRole('button', { name: new RegExp(t.buy) })
-        .first()
-        .click(),
-    );
-    check(
-      buy.status === 200,
-      `shop purchase -> 200 (${JSON.stringify(buy.body.state.inventory)})`,
-      log,
-    );
-    check(
-      buy.body.state.gold < equip.body.state.gold,
-      `gold ${equip.body.state.gold} -> ${buy.body.state.gold}`,
-      log,
-    );
-    check(
-      (await stat(page, t.gold)) === buy.body.state.gold,
-      'UI gold matches after the purchase',
-      log,
-    );
-    goldBeforeReload = buy.body.state.gold;
-  } else {
-    log.push('     shop: not in this build (Stage B)');
-  }
+  check(await page.locator('#shop-card').isVisible(), 'shop shown', log);
+  const buy = await json('/api/buy', () =>
+    page
+      .locator('#shop')
+      .getByRole('button', { name: new RegExp(t.buy) })
+      .first()
+      .click(),
+  );
+  check(
+    buy.status === 200 && buy.body.state.inventory.oak_club === 1,
+    `shop purchase -> 200, bag: ${JSON.stringify(buy.body.state.inventory)}`,
+    log,
+  );
+  check(
+    buy.body.state.gold === equip.body.state.gold - 40,
+    `gold ${equip.body.state.gold} -> ${buy.body.state.gold} (price 40)`,
+    log,
+  );
+  check(
+    (await stat(page, t.gold)) === buy.body.state.gold,
+    'UI gold matches after the purchase',
+    log,
+  );
+  check(
+    (await page.locator('#bag').textContent()).includes(lang === 'pt' ? 'Clava' : 'Oak Club'),
+    'bought item listed in the bag',
+    log,
+  );
+
+  const ridge = await json('/api/zone', () =>
+    page.getByRole('button', { name: new RegExp(RIDGE[lang]) }).click(),
+  );
+  check(
+    ridge.status === 200 && ridge.body.state.zone === 'ridge',
+    `moved to the second zone at level ${ridge.body.state?.level}`,
+    log,
+  );
+  const ridgeWelcome = await waitForFrame(
+    frames,
+    (m) => m.t === 'welcome' && m.zone === 'ridge',
+    page,
+  );
+  check(
+    ridgeWelcome.players.some((p) => p.pid === ridgeWelcome.you),
+    `joined ridge channel ${ridgeWelcome.ch}`,
+    log,
+  );
+  await page.locator('#scene-title', { hasText: RIDGE[lang] }).waitFor();
 
   await page.locator('#emote-bar button').first().click();
   await page.waitForTimeout(500);
@@ -278,12 +299,15 @@ async function run(browser, lang, width, log) {
   );
   check(resumed.status === 200, 'reload + continue -> 200 (same character, not a new one)', log);
   const s = resumed.body.state;
+  const kept = ridge.body.state;
   check(
     s.name === name &&
-      s.level === after.level &&
-      s.gold === goldBeforeReload &&
-      s.weapon === 'hopper_fang',
-    `state kept after reload: ${name}, level ${s.level}, ${s.gold} gold, weapon ${s.weapon}`,
+      s.level === kept.level &&
+      s.gold === kept.gold &&
+      s.zone === 'ridge' &&
+      s.weapon === 'hopper_fang' &&
+      s.inventory.oak_club === 1,
+    `state kept after reload: ${name}, level ${s.level}, ${s.gold} gold, zone ${s.zone}, weapon ${s.weapon}, oak_club ${s.inventory.oak_club}`,
     log,
   );
   await page.locator('#game').waitFor();

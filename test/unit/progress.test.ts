@@ -46,21 +46,27 @@ function replay(input: ProgressInput) {
 }
 
 describe('computeProgress', () => {
-  it('equals a kill-by-kill replay of the same window', () => {
-    for (const hours of [0.05, 0.5, 2, 6]) {
-      const input = { ...base, now: base.windowStart + hours * HOUR };
-      const result = computeProgress(input);
-      const expected = replay(input);
-      expect(
-        { kills: result.kills, level: result.level, xp: result.xp, gold: result.goldGained },
-        `${hours} h`,
-      ).toEqual({
-        kills: expected.kills,
-        level: expected.level,
-        xp: expected.xp,
-        gold: expected.gold,
-      });
-      expect(result.usedMs).toBe(expected.usedMs);
+  it('equals a kill-by-kill replay of the same window, in both hunting zones', () => {
+    const starts = [
+      { zone: 'meadow', level: 1, weapon: null, armor: null },
+      { zone: 'ridge', level: 5, weapon: 'hopper_fang', armor: 'quilted_vest' },
+    ];
+    for (const start of starts) {
+      for (const hours of [0.05, 0.5, 2, 6, 12]) {
+        const input = { ...base, ...start, now: base.windowStart + hours * HOUR };
+        const result = computeProgress(input);
+        const expected = replay(input);
+        expect(
+          { kills: result.kills, level: result.level, xp: result.xp, gold: result.goldGained },
+          `${start.zone} ${hours} h`,
+        ).toEqual({
+          kills: expected.kills,
+          level: expected.level,
+          xp: expected.xp,
+          gold: expected.gold,
+        });
+        expect(result.usedMs).toBe(expected.usedMs);
+      }
     }
   });
 
@@ -95,19 +101,27 @@ describe('computeProgress', () => {
     expect(result.usedMs + result.leftoverMs).toBe(12_345_678);
   });
 
-  it('pays the same in two claims as in one (the leftover carries over)', () => {
-    const whole = computeProgress(base);
-    const first = computeProgress({ ...base, now: base.windowStart + HOUR });
-    const second = computeProgress({
-      ...base,
-      level: first.level,
-      xp: first.xp,
-      windowStart: base.windowStart + HOUR - first.leftoverMs,
-    });
-    expect(first.kills + second.kills).toBe(whole.kills);
-    expect(first.goldGained + second.goldGained).toBe(whole.goldGained);
-    expect(second.level).toBe(whole.level);
-    expect(second.xp).toBe(whole.xp);
+  it('pays the same in two claims as in one (the leftover carries over), in both zones', () => {
+    for (const start of [
+      { zone: 'meadow', level: 1 },
+      { zone: 'meadow', level: 7 }, // above the zone's levels: reduced XP
+      { zone: 'ridge', level: 5 },
+    ]) {
+      const from = { ...base, ...start, now: base.windowStart + 9 * HOUR };
+      const whole = computeProgress(from);
+      const first = computeProgress({ ...from, now: base.windowStart + 4 * HOUR });
+      const second = computeProgress({
+        ...from,
+        level: first.level,
+        xp: first.xp,
+        windowStart: base.windowStart + 4 * HOUR - first.leftoverMs,
+      });
+      const label = `${start.zone} from level ${start.level}`;
+      expect(first.kills + second.kills, label).toBe(whole.kills);
+      expect(first.xpGained + second.xpGained, label).toBe(whole.xpGained);
+      expect(first.goldGained + second.goldGained, label).toBe(whole.goldGained);
+      expect([second.level, second.xp], label).toEqual([whole.level, whole.xp]);
+    }
   });
 
   it('pays nothing in town and nothing for an empty window', () => {

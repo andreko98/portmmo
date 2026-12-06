@@ -36,7 +36,11 @@ export interface KillRate {
   gold: number;
 }
 
-/** Expected values per kill in a zone, as a weighted average over its monsters. */
+/**
+ * Expected values per kill in a zone, as a weighted average over its monsters. XP and gold per kill
+ * are rounded down to whole points, so a window pays the same whether it is claimed at once or in
+ * parts, and the result equals a kill-by-kill replay exactly.
+ */
 export function killRate(zone: Zone, level: number, s: Stats): KillRate | null {
   if (zone.monsters.length === 0) return null;
   let ms = 0;
@@ -52,7 +56,7 @@ export function killRate(zone: Zone, level: number, s: Stats): KillRate | null {
   }
   const over = level - zone.maxLevel;
   if (over > 0) xp *= Math.max(0.2, 1 - 0.25 * over);
-  return { ms: Math.round(ms), xp, gold };
+  return { ms: Math.round(ms), xp: Math.floor(xp + 1e-9), gold: Math.floor(gold + 1e-9) };
 }
 
 export interface ProgressInput {
@@ -121,7 +125,7 @@ export function computeProgress(input: ProgressInput): ProgressResult {
     const need = xpToNext(level) - xp;
     const killsToLevel = Math.ceil(need / rate.xp);
     if (killsToLevel * rate.ms <= remaining) {
-      const gained = Math.floor(killsToLevel * rate.xp);
+      const gained = killsToLevel * rate.xp;
       kills += killsToLevel;
       remaining -= killsToLevel * rate.ms;
       gold += killsToLevel * rate.gold;
@@ -131,7 +135,7 @@ export function computeProgress(input: ProgressInput): ProgressResult {
       continue;
     }
     const k = Math.floor(remaining / rate.ms);
-    const gained = Math.floor(k * rate.xp);
+    const gained = k * rate.xp;
     kills += k;
     remaining -= k * rate.ms;
     gold += k * rate.gold;
@@ -144,7 +148,7 @@ export function computeProgress(input: ProgressInput): ProgressResult {
   result.leftoverMs = remaining;
   result.kills = kills;
   result.xpGained = xpGained;
-  result.goldGained = Math.floor(gold);
+  result.goldGained = gold;
   result.level = level;
   result.xp = xp;
   result.drops = rollDrops(

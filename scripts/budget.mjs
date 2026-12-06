@@ -218,6 +218,11 @@ async function playDay(player, { firstDay }) {
       if (equip.status !== 200) throw new Error(`equip -> ${equip.status}`);
       equipped = true;
     }
+    if (visit === 3) {
+      // one shop purchase per day
+      const bought = await player.api('POST', '/api/buy', { item: 'quilted_vest' });
+      if (bought.status !== 200) throw new Error(`buy -> ${bought.status}`);
+    }
     for (let e = 0; e < emotesPerVisit; e++) {
       if (e === Math.floor(emotesPerVisit / 2)) {
         for (let r = 0; r < RECONNECTS_PER_VISIT; r++) {
@@ -384,6 +389,7 @@ const result = {
     reconnectsPerVisit: RECONNECTS_PER_VISIT,
     mistakenClaimsPerDay: 1,
     gearChangesPerDay: 1,
+    purchasesPerDay: 1,
     headroom: HEADROOM,
   },
   runSeconds: Math.round((Date.now() - started) / 1000),
@@ -486,7 +492,8 @@ headroom.
   day (${Math.round(w.emotesPerDay / w.visitsPerDay)} per visit, one every 3.1 s).
 - Every visit: Play (\`POST /api/guest\`), channel connection, claim, emotes, leave.
 - ${w.reconnectsPerVisit} reconnect per visit (a network blip: close + new upgrade), ${w.mistakenClaimsPerDay}
-  mistaken second claim per day (refused with 429), ${w.gearChangesPerDay} gear change per day.
+  mistaken second claim per day (refused with 429), ${w.gearChangesPerDay} gear change and
+  ${w.purchasesPerDay} shop purchase per day.
 - The first day also creates the character and moves it from town to the meadow.
 - ${w.players} players played at the same time in the same channel, so the counts include presence
   and emote broadcasts to others (outgoing messages, which are free).

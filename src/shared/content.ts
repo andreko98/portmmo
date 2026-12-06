@@ -35,7 +35,23 @@ export interface Zone {
 }
 
 export const ITEMS: Record<string, Item> = {
+  // drops
   hopper_fang: { id: 'hopper_fang', slot: 'weapon', atk: 3, def: 0 },
+  mole_claw: { id: 'mole_claw', slot: 'weapon', atk: 9, def: 0 },
+  ashweave_coat: { id: 'ashweave_coat', slot: 'armor', atk: 0, def: 7 },
+  // shop
+  oak_club: { id: 'oak_club', slot: 'weapon', atk: 2, def: 0 },
+  quilted_vest: { id: 'quilted_vest', slot: 'armor', atk: 0, def: 2 },
+  copper_hatchet: { id: 'copper_hatchet', slot: 'weapon', atk: 6, def: 0 },
+  riveted_jerkin: { id: 'riveted_jerkin', slot: 'armor', atk: 0, def: 5 },
+};
+
+/** The town shop: a fixed list at fixed prices in gold. Drops are never sold here. */
+export const SHOP: Record<string, number> = {
+  oak_club: 40,
+  quilted_vest: 60,
+  copper_hatchet: 400,
+  riveted_jerkin: 600,
 };
 
 export const ZONES: Record<string, Zone> = {
@@ -53,6 +69,31 @@ export const ZONES: Record<string, Zone> = {
         gold: 2,
         weight: 1,
         drops: [{ item: 'hopper_fang', chance: 0.006 }],
+      },
+    ],
+  },
+  ridge: {
+    id: 'ridge',
+    minLevel: 5,
+    maxLevel: 10,
+    monsters: [
+      {
+        id: 'cinder_mole',
+        hp: 40,
+        atk: 9,
+        xp: 22,
+        gold: 6,
+        weight: 0.6,
+        drops: [{ item: 'mole_claw', chance: 0.004 }],
+      },
+      {
+        id: 'ash_wisp',
+        hp: 28,
+        atk: 12,
+        xp: 26,
+        gold: 7,
+        weight: 0.4,
+        drops: [{ item: 'ashweave_coat', chance: 0.003 }],
       },
     ],
   },

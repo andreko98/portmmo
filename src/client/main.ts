@@ -8,7 +8,7 @@ import type {
   ServerMessage,
   StateResponse,
 } from '../shared/api';
-import { EMOTES, ITEMS, ZONE_IDS, type EmoteId } from '../shared/content';
+import { EMOTES, ITEMS, SHOP, ZONE_IDS, type EmoteId } from '../shared/content';
 import { computeProgress } from '../shared/progress';
 import { api, ApiError } from './api';
 import { EMOJI, emoteText, STRINGS, type Lang, type Strings } from './i18n';
@@ -135,12 +135,8 @@ function renderGame(): void {
       : owned.map(([id, count]) => {
           const li = document.createElement('li');
           const label = document.createElement('span');
-          const item = ITEMS[id];
-          const bonus = item
-            ? [item.atk && `+${item.atk} ${s.atk}`, item.def && `+${item.def} ${s.def}`]
-            : [];
-          label.textContent = `${itemName(id)} ×${count} (${bonus.filter(Boolean).join(', ')})`;
-          const slot = item?.slot;
+          label.textContent = `${itemName(id)} ×${count} (${bonusText(id)})`;
+          const slot = ITEMS[id]?.slot;
           const equipped = slot !== undefined && st[slot] === id;
           li.append(
             label,
@@ -151,7 +147,35 @@ function renderGame(): void {
           return li;
         })),
   );
+  renderShop(itemName, st);
   renderPending();
+}
+
+function bonusText(id: string): string {
+  const item = ITEMS[id];
+  if (!item) return '';
+  return [item.atk && `+${item.atk} ${s.atk}`, item.def && `+${item.def} ${s.def}`]
+    .filter(Boolean)
+    .join(', ');
+}
+
+function renderShop(itemName: (id: string) => string, st: GameState): void {
+  $('shop-card').hidden = false;
+  $('shop').replaceChildren(
+    ...Object.entries(SHOP).map(([id, price]) => {
+      const li = document.createElement('li');
+      const label = document.createElement('span');
+      const owned = st.inventory[id] ?? 0;
+      label.textContent = `${itemName(id)} (${bonusText(id)})${owned ? ` ×${owned}` : ''}`;
+      li.append(
+        label,
+        button(s.buy(price), () => void buy(id), {
+          ...(st.gold < price ? { ariaDisabled: 'true' } : {}),
+        }),
+      );
+      return li;
+    }),
+  );
 }
 
 function renderPending(): void {
@@ -286,6 +310,16 @@ async function equip(slot: 'weapon' | 'armor', item: string | null): Promise<voi
     const response = await api<ActionResponse>('/api/equip', { slot, item });
     setState(response.state);
     status(describeClaim(response));
+  } catch (error) {
+    status(errorText(error));
+  }
+}
+
+async function buy(item: string): Promise<void> {
+  try {
+    const response = await api<ActionResponse>('/api/buy', { item });
+    setState(response.state);
+    status(s.bought(s.items[item] ?? item));
   } catch (error) {
     status(errorText(error));
   }

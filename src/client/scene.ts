@@ -20,6 +20,7 @@ interface Actor {
 }
 
 interface Critter {
+  kind: 'hopper' | 'mole' | 'wisp';
   x: number;
   y: number;
   tx: number;
@@ -63,14 +64,17 @@ export class Scene {
   setZone(zone: string): void {
     this.zone = zone;
     const random = seeded(zone);
-    this.critters =
-      zone === 'town'
-        ? []
-        : Array.from({ length: 5 }, () => {
-            const x = 80 + random() * 640;
-            const y = 210 + random() * 120;
-            return { x, y, tx: x, ty: y, waitUntil: 0, hop: random() * 6 };
-          });
+    const kinds: Critter['kind'][] =
+      zone === 'meadow'
+        ? ['hopper', 'hopper', 'hopper', 'hopper', 'hopper']
+        : zone === 'ridge'
+          ? ['mole', 'mole', 'mole', 'wisp', 'wisp']
+          : [];
+    this.critters = kinds.map((kind) => {
+      const x = 80 + random() * 640;
+      const y = 210 + random() * 120;
+      return { kind, x, y, tx: x, ty: y, waitUntil: 0, hop: random() * 6 };
+    });
     this.draw(performance.now());
   }
 
@@ -136,7 +140,15 @@ export class Scene {
     ctx.setTransform(scale, 0, 0, scale, 0, 0);
     this.drawBackground();
     const drawables: { y: number; draw: () => void }[] = [
-      ...this.critters.map((c) => ({ y: c.y, draw: () => this.drawHopper(c) })),
+      ...this.critters.map((c) => ({
+        y: c.y,
+        draw: () =>
+          c.kind === 'mole'
+            ? this.drawMole(c)
+            : c.kind === 'wisp'
+              ? this.drawWisp(c)
+              : this.drawHopper(c),
+      })),
       ...[...this.actors.values()].map((a) => ({ y: a.y, draw: () => this.drawActor(a, time) })),
     ];
     for (const d of drawables.sort((a, b) => a.y - b.y)) d.draw();
@@ -145,14 +157,43 @@ export class Scene {
   private drawBackground(): void {
     const { ctx } = this;
     const town = this.zone === 'town';
+    const ridge = this.zone === 'ridge';
     const sky = ctx.createLinearGradient(0, 0, 0, 180);
-    sky.addColorStop(0, town ? '#2c3e66' : '#3a6b8c');
-    sky.addColorStop(1, town ? '#6d7fa8' : '#9cc7d6');
+    sky.addColorStop(0, town ? '#2c3e66' : ridge ? '#3b2f3f' : '#3a6b8c');
+    sky.addColorStop(1, town ? '#6d7fa8' : ridge ? '#a2706a' : '#9cc7d6');
     ctx.fillStyle = sky;
     ctx.fillRect(0, 0, WORLD_W, 180);
-    ctx.fillStyle = town ? '#6b6157' : '#4f8f3a';
+    ctx.fillStyle = town ? '#6b6157' : ridge ? '#5a4a44' : '#4f8f3a';
     ctx.fillRect(0, 170, WORLD_W, WORLD_H - 170);
-    if (town) {
+    if (ridge) {
+      // ash slopes, dark rocks and drifting embers
+      ctx.fillStyle = '#463a3a';
+      ctx.beginPath();
+      ctx.moveTo(0, 175);
+      ctx.lineTo(160, 90);
+      ctx.lineTo(300, 175);
+      ctx.lineTo(420, 110);
+      ctx.lineTo(620, 175);
+      ctx.lineTo(720, 100);
+      ctx.lineTo(WORLD_W, 175);
+      ctx.fill();
+      const random = seeded('ridge');
+      ctx.fillStyle = '#2f2626';
+      for (let i = 0; i < 9; i++) {
+        const x = random() * WORLD_W;
+        const y = 190 + random() * 160;
+        const r = 8 + random() * 14;
+        ctx.beginPath();
+        ctx.moveTo(x - r, y);
+        ctx.lineTo(x - r / 3, y - r);
+        ctx.lineTo(x + r, y);
+        ctx.fill();
+      }
+      for (let i = 0; i < 40; i++) {
+        ctx.fillStyle = i % 2 ? '#f08a3c' : '#ffc070';
+        ctx.fillRect(random() * WORLD_W, 180 + random() * 175, 2, 2);
+      }
+    } else if (town) {
       // houses and the shop stall
       const houses: [number, number, string][] = [
         [60, 90, '#a0522d'],
@@ -219,6 +260,54 @@ export class Scene {
     ctx.fillStyle = '#1b1b1b';
     ctx.fillRect(c.x - 5, c.y - 11 - lift, 2, 3);
     ctx.fillRect(c.x + 3, c.y - 11 - lift, 2, 3);
+  }
+
+  /** The ridge's burrowing monster: a round ash-grey digger with a pale snout and claws. */
+  private drawMole(c: Critter): void {
+    const { ctx } = this;
+    ctx.fillStyle = 'rgba(0,0,0,0.3)';
+    ctx.beginPath();
+    ctx.ellipse(c.x, c.y + 2, 15, 4, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#7d6a5f';
+    ctx.beginPath();
+    ctx.ellipse(c.x, c.y - 10, 16, 12, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#e3b9a3';
+    ctx.beginPath();
+    ctx.ellipse(c.x + 12, c.y - 9, 6, 4, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#f2e6d8';
+    ctx.fillRect(c.x - 12, c.y - 2, 3, 4);
+    ctx.fillRect(c.x - 6, c.y - 2, 3, 4);
+    ctx.fillRect(c.x + 4, c.y - 2, 3, 4);
+    ctx.fillStyle = '#1b1b1b';
+    ctx.fillRect(c.x + 5, c.y - 15, 2, 2);
+  }
+
+  /** The ridge's floating monster: a small flame-like spirit that bobs in the air. */
+  private drawWisp(c: Critter): void {
+    const { ctx } = this;
+    const bob = this.reduced ? 0 : Math.sin(c.hop) * 4;
+    const y = c.y - 22 + bob;
+    ctx.fillStyle = 'rgba(0,0,0,0.2)';
+    ctx.beginPath();
+    ctx.ellipse(c.x, c.y + 2, 9, 3, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255,160,80,0.35)';
+    ctx.beginPath();
+    ctx.arc(c.x, y, 15, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ffb35c';
+    ctx.beginPath();
+    ctx.moveTo(c.x - 9, y + 4);
+    ctx.quadraticCurveTo(c.x - 6, y - 14, c.x, y - 18);
+    ctx.quadraticCurveTo(c.x + 6, y - 14, c.x + 9, y + 4);
+    ctx.quadraticCurveTo(c.x, y + 12, c.x - 9, y + 4);
+    ctx.fill();
+    ctx.fillStyle = '#3a1d0e';
+    ctx.fillRect(c.x - 4, y - 3, 2, 3);
+    ctx.fillRect(c.x + 2, y - 3, 2, 3);
   }
 
   private drawActor(a: Actor, time: number): void {

@@ -261,6 +261,11 @@ p {
   gap: 0.5rem;
 }
 
+.list .button {
+  flex: none;
+  white-space: nowrap;
+}
+
 .status {
   min-height: 1.5em;
   margin-top: 0.5rem;
