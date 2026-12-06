@@ -83,7 +83,7 @@ async function route(request: Request, env: Env, deps: Deps, db: Db): Promise<Re
     case 'POST /api/buy':
       return withCharacter(c, (row) => buy(c, row));
     case 'GET /api/ws':
-      return withCharacter(c, (row) => joinChannel(request, env, row, db.usage, deps.reportUsage));
+      return withCharacter(c, (row) => joinChannel(request, env, row, db, deps.reportUsage));
   }
   return fail(404, 'not_found');
 }
@@ -234,7 +234,20 @@ async function changeZone(c: Context, row: CharacterRow): Promise<Response> {
   if (settled.row.level < minLevel) return fail(403, 'level_too_low', { minLevel });
   const next = { ...settled.row, zone };
   if (!(await c.db.saveCharacter(next))) return fail(409, 'conflict');
+  await leaveOldChannel(c, row);
   return json({ claim: settled.claim, state: publicState(next, now) });
+}
+
+/** After a zone change the character must not stay present in its old zone's channel. */
+async function leaveOldChannel(c: Context, row: CharacterRow): Promise<void> {
+  if (!row.channel) return;
+  c.db.usage.doRequests += 1;
+  try {
+    await c.env.CHANNEL.get(c.env.CHANNEL.idFromName(row.channel)).drop(row.id);
+  } catch (error) {
+    // The zone change is saved; the next channel join removes the old socket instead.
+    console.error('could not remove the character from its old channel', error);
+  }
 }
 
 /** Buys one item from the fixed shop list. Price and count come from the server, never the body. */

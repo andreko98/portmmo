@@ -45,6 +45,7 @@ export function newCharacter(id: string, now: number): CharacterRow {
     inventory: '{}',
     rev: 0,
     created_at: now,
+    channel: null,
   };
 }
 

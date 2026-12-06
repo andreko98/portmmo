@@ -5,7 +5,7 @@ describe('GET /api/health', () => {
   it('reports ok and the last applied D1 migration', async () => {
     const response = await exports.default.fetch('http://localhost/api/health');
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ status: 'ok', migration: '0001_init.sql' });
+    expect(await response.json()).toEqual({ status: 'ok', migration: '0002_channel.sql' });
   });
 
   it('answers unknown API paths with 404 JSON', async () => {

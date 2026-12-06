@@ -2,6 +2,7 @@
 import { evictDurableObject, runInDurableObject } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { afterEach, describe, expect, it } from 'vitest';
+import { prod } from './helpers';
 import { channel, closeAll, connect, join, openSockets, sleep, type Player } from './ws';
 
 afterEach(closeAll);
@@ -185,5 +186,40 @@ describe('emotes', () => {
     expect(afterObject).toEqual(beforeObject);
     expect(afterObject.alarm).toBeNull();
     expect(afterObject.kv).toEqual([]);
+  });
+});
+
+// Last in the file: these leave emote rows in channel storage, which the test above must not see.
+describe('zone change', () => {
+  const until = async (condition: () => boolean) => {
+    for (let i = 0; i < 40 && !condition(); i++) await sleep(50);
+    return condition();
+  };
+  const moveTo = (p: Player, zone: string) =>
+    prod('/api/zone', { cookie: p.cookie, body: { zone } });
+
+  it('the old channel drops the player at once: others see it leave, later joins see no ghost', async () => {
+    const a = await join('meadow');
+    const b = await join('meadow');
+    expect(b.welcome.ch).toBe(a.welcome.ch);
+    expect((await moveTo(a, 'town')).status).toBe(200);
+    expect(await b.client.next((m) => m.t === 'leave')).toEqual({ t: 'leave', pid: a.welcome.you });
+    expect(await until(() => a.client.closed)).toBe(true);
+    expect(a.client.closeCode).toBe(4002);
+    expect(await openSockets('meadow', a.welcome.ch)).toBe(1);
+    const c = await join('meadow');
+    expect(c.welcome.ch).toBe(a.welcome.ch);
+    expect(names(c)).toEqual([b.name, c.name].sort());
+    expect((await connect(a.cookie, a.name)).welcome).toMatchObject({ zone: 'town' });
+  });
+
+  it('the old channel drops the player also after that channel object was evicted', async () => {
+    const a = await join('meadow');
+    const b = await join('meadow');
+    await evictDurableObject(channel('meadow', a.welcome.ch));
+    expect((await moveTo(a, 'town')).status).toBe(200);
+    expect(await b.client.next((m) => m.t === 'leave')).toEqual({ t: 'leave', pid: a.welcome.you });
+    expect(await until(() => a.client.closed)).toBe(true);
+    expect(await openSockets('meadow', a.welcome.ch)).toBe(1);
   });
 });

@@ -26,6 +26,8 @@ interface Attachment {
   pid: string;
   player: PlayerInfo;
   lastEmoteAt: number;
+  /** Set when the server removed the socket (drop); its later close event changes nothing. */
+  gone?: boolean;
 }
 
 function attachment(ws: WebSocket): Attachment | null {
@@ -147,9 +149,22 @@ export class ZoneChannel extends DurableObject<Env> {
     this.leave(ws);
   }
 
+  /**
+   * Removes a character that moved to another zone: closes its sockets (4002) and tells the others
+   * at once. Sockets and attachments survive hibernation and eviction, so this works after both.
+   */
+  drop(guestId: string): void {
+    for (const { ws, a } of this.members()) {
+      if (a.player.guestId !== guestId) continue;
+      this.leave(ws);
+      ws.serializeAttachment({ ...a, gone: true });
+      ws.close(4002, 'moved');
+    }
+  }
+
   private leave(ws: WebSocket): void {
     const a = attachment(ws);
-    if (!a) return;
+    if (!a || a.gone) return;
     if (Date.now() - a.lastEmoteAt < EMOTE_COOLDOWN_MS) this.rememberEmote(a);
     this.broadcast({ t: 'leave', pid: a.pid }, ws);
   }

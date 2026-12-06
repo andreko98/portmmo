@@ -23,6 +23,8 @@ export interface CharacterRow {
   inventory: string;
   rev: number;
   created_at: number;
+  /** Channel the character was last admitted to, "<zone>:<n>"; null before the first connection. */
+  channel: string | null;
 }
 
 export class Db {
@@ -60,6 +62,11 @@ export class Db {
 
   character(id: string): Promise<CharacterRow | null> {
     return this.first<CharacterRow>('SELECT * FROM characters WHERE id = ?', id);
+  }
+
+  /** Records the channel; separate from saveCharacter so it never conflicts with game actions. */
+  async setChannel(id: string, channel: string): Promise<void> {
+    await this.run('UPDATE characters SET channel = ? WHERE id = ?', channel, id);
   }
 
   /** Writes the whole row if nobody changed it since it was read (optimistic concurrency). */

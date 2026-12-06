@@ -381,7 +381,8 @@ function connect(): void {
   ws.onclose = (event) => {
     if (socket !== ws) return;
     socket = null;
-    if (event.code === 4001) {
+    // 4001: another tab joined; 4002: the character changed zone (this tab's changeZone reconnects).
+    if (event.code === 4001 || event.code === 4002) {
       text('channel', s.replaced);
       return;
     }

@@ -1,9 +1,10 @@
-// Lobby: routes a WebSocket to the first channel of the character's zone that admits it. It keeps no
-// state and makes no decision: each channel object admits or refuses (409) atomically, so the lobby
-// can never over-fill a channel or drift. It stays out of the message path: after the 101 answer the
-// socket belongs to the channel.
+// Lobby: routes a WebSocket to the first channel of the character's zone that admits it. It makes no
+// admission decision: each channel object admits or refuses (409) atomically, so the lobby can never
+// over-fill a channel. It records the admitting channel on the character (D1, only when it changes)
+// so that a zone change can remove the character from it. It stays out of the message path: after
+// the 101 answer the socket belongs to the channel.
 import { fail } from './http';
-import type { CharacterRow, Usage } from './db';
+import type { CharacterRow, Db } from './db';
 
 export const MAX_CHANNELS = 50;
 
@@ -21,9 +22,10 @@ export async function joinChannel(
   request: Request,
   env: Env,
   row: CharacterRow,
-  usage: Usage,
+  db: Db,
   reportUsage = false,
 ): Promise<Response> {
+  const usage = db.usage;
   if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
     return fail(426, 'upgrade_required');
   }
@@ -36,7 +38,8 @@ export async function joinChannel(
     armor: row.armor,
   };
   for (let n = 1; n <= MAX_CHANNELS; n++) {
-    const stub = env.CHANNEL.get(env.CHANNEL.idFromName(`${row.zone}:${n}`));
+    const name = `${row.zone}:${n}`;
+    const stub = env.CHANNEL.get(env.CHANNEL.idFromName(name));
     usage.doRequests += 1;
     // Fresh headers: nothing the client sent reaches the channel except through these fields.
     const headers = new Headers({
@@ -46,7 +49,10 @@ export async function joinChannel(
     });
     if (reportUsage) headers.set('x-portmmo-usage', JSON.stringify(usage));
     const response = await stub.fetch('https://channel.internal/join', { headers });
-    if (response.status !== 409) return response;
+    if (response.status === 409) continue;
+    // Remember where the character is, so a zone change can remove it from this channel.
+    if (response.status === 101 && name !== row.channel) await db.setChannel(row.id, name);
+    return response;
   }
   return fail(503, 'all_channels_full');
 }
