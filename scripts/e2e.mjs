@@ -458,6 +458,8 @@ async function browserPlayer(browser, lang, route) {
   page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
   page.on('pageerror', (e) => errors.push(e.message));
   const sockets = [];
+  const requests = []; // HTTP requests; WebSocket upgrades are in `sockets`
+  page.on('request', (r) => requests.push(r.url()));
   page.on('websocket', (ws) => {
     const s = { welcomes: [] };
     sockets.push(s);
@@ -486,7 +488,7 @@ async function browserPlayer(browser, lang, route) {
   const count = () => page.locator('#players li').count();
   const channelLog = () => page.evaluate(() => window.channelLog);
   const mark = (label) => page.evaluate((l) => window.channelLog.push({ mark: l }), label);
-  return { context, page, errors, sockets, count, channelLog, mark };
+  return { context, page, errors, sockets, requests, count, channelLog, mark };
 }
 
 async function until(condition, ms, what) {
@@ -617,6 +619,7 @@ async function resetWith(players, slow, log, lang) {
   const before = await Promise.all(players.map((p) => p.page.locator('#channel').textContent()));
   check(before[0] === before[1], `both in "${before[0]}" with the flooder`, log);
   for (const p of players) await p.mark('flood');
+  const requestsBefore = players.map((p) => p.requests.length);
   flooder.flood(50);
   await until(
     () => players.every((p) => p.sockets.length === 2 && p.sockets[1].welcomes.length),
@@ -660,6 +663,12 @@ async function resetWith(players, slow, log, lang) {
     check(
       Math.min(...sizes) >= n,
       `player ${i + 1}: the list never dropped below the ${n} players besides the flooder (min ${Math.min(...sizes)})`,
+      log,
+    );
+    const extra = p.requests.slice(requestsBefore[i]);
+    check(
+      p.sockets.length === 2 && extra.length === 0,
+      `player ${i + 1}: the rejoin was 1 WebSocket and no other request (${JSON.stringify(extra)})`,
       log,
     );
     const [first, second] = p.sockets.map((s) => s.welcomes[0]);

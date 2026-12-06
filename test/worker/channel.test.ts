@@ -517,9 +517,30 @@ describe('message flood', () => {
       flooder: 4003,
       other: 4004,
     });
-    const back = await connect(b.cookie, b.name);
-    expect(back.welcome).toMatchObject({ zone: 'meadow', ch: a.welcome.ch, you: b.welcome.you });
-    expect(names(back)).toEqual([b.name]);
+    // The rejoin costs what any join costs: 1 Worker request, 1 channel request, 1 D1 row read and
+    // no write. The welcome's usage is taken before the lobby records the channel, so a trigger
+    // counts the writes.
+    await env.DB.prepare('CREATE TABLE rejoin_writes (n INTEGER)').run();
+    await env.DB.prepare(
+      'CREATE TRIGGER rejoin_write AFTER UPDATE ON characters BEGIN INSERT INTO rejoin_writes VALUES (1); END',
+    ).run();
+    try {
+      const response = await new TestClock().fetch('/api/ws', {
+        cookie: b.cookie,
+        headers: { Upgrade: 'websocket' },
+      });
+      const back = new WsClient(response.webSocket!);
+      const welcome = (await back.next((m) => m.t === 'welcome')) as Player['welcome'];
+      expect(welcome).toMatchObject({ zone: 'meadow', ch: a.welcome.ch, you: b.welcome.you });
+      expect(welcome.players.map((p) => p.name)).toEqual([b.name]);
+      expect(welcome['usage']).toMatchObject({ d1RowsRead: 1, doRequests: 1 });
+      const writes = await env.DB.prepare('SELECT count(*) AS n FROM rejoin_writes').first('n');
+      expect(writes).toBe(0);
+      back.close();
+    } finally {
+      await env.DB.prepare('DROP TRIGGER rejoin_write').run();
+      await env.DB.prepare('DROP TABLE rejoin_writes').run();
+    }
   });
 
   it('a sender that keeps sending one message at a time is cut off after the burst', async () => {
