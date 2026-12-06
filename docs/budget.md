@@ -40,12 +40,12 @@ New player (first day): `GET /api/ws 101` ×11, `POST /api/buy 200` ×1, `POST /
 | Worker requests (API + WebSocket upgrades)                           | 23               | 24                     |
 | D1 rows read                                                         | 30               | 36                     |
 | D1 rows written                                                      | 7                | 15                     |
-| Durable Object requests (lobby upgrades, drops from the old channel) | 10               | 13                     |
+| Durable Object requests (lobby upgrades, drops from the old channel) | 10               | 12                     |
 | Incoming WebSocket messages (emotes + closes)                        | 30               | 31                     |
-| Outgoing WebSocket messages received (free)                          | 77               | 80                     |
-| Durable Object SQL rows read (upper bound)                           | 10               | 13                     |
+| Outgoing WebSocket messages received (free)                          | 80               | 76                     |
+| Durable Object SQL rows read (upper bound)                           | 10               | 12                     |
 | Durable Object SQL rows written                                      | 0                | 0                      |
-| Durable Object events (wake-ups, for the duration model)             | 40               | 44                     |
+| Durable Object events (wake-ups, for the duration model)             | 40               | 43                     |
 
 A join into another channel than the player's last one (the first connection, a zone change) also
 records the new channel in D1 after the welcome is sent, so the server cannot report it; the bot adds
@@ -72,12 +72,12 @@ New players only (every player on their first day; the worst case for D1 writes)
 | Free limit (per day)                       | Per player-day | Limit     | Players/day at 25% headroom |
 | ------------------------------------------ | -------------- | --------- | --------------------------- |
 | Worker requests (API + upgrades)           | 24             | 100,000   | 3,125                       |
-| DO requests, messages 1:1                  | 44             | 100,000   | 1,704                       |
-| DO requests, messages 20:1 (documented)    | 14.55          | 100,000   | 5,154                       |
-| DO duration, 50 ms per event (GB-s, model) | 0.28           | 13,000    | 34,623                      |
+| DO requests, messages 1:1                  | 43             | 100,000   | 1,744                       |
+| DO requests, messages 20:1 (documented)    | 13.55          | 100,000   | 5,535                       |
+| DO duration, 50 ms per event (GB-s, model) | 0.28           | 13,000    | 35,428                      |
 | D1 rows read                               | 36             | 5,000,000 | 104,166                     |
 | D1 rows written                            | 15             | 100,000   | 5,000                       |
-| DO SQL rows read                           | 13             | 5,000,000 | 288,461                     |
+| DO SQL rows read                           | 12             | 5,000,000 | 312,500                     |
 | DO SQL rows written                        | 0              | 100,000   | no limit reached            |
 
 ### Bottleneck
@@ -98,8 +98,9 @@ Documented billing, from Cloudflare's
 pages (read 2026-12-06):
 
 - "Durable Objects are billed for compute duration (wall-clock time) while the Durable Object is
-  actively running"; "A Durable Object incurs duration charges when it is actively executing
-  JavaScript".
+  actively running or is idle in memory but unable to hibernate." "A Durable Object incurs duration
+  charges when it is actively executing JavaScript — either handling a request or running event
+  handlers — or when it is idle but does not meet the conditions for hibernation."
 - "Durable Objects that are idle and eligible for hibernation are not billed for duration" …
   "even before the runtime has hibernated them."
 - Duration is charged for "the 128 MB of memory your Durable Object is allocated, regardless of
@@ -116,8 +117,8 @@ pages (read 2026-12-06):
 object handles: a join (upgrade), a drop from the old channel, an emote, a close. Derivation: in this
 run the local emote round trip (client → channel → client: the handler plus the loopback network and
 the test client) has a median of 4.6 ms and a
-p95 of 15 ms. 50 ms is about
-3.3× that p95, to leave room for slower
+p95 of 16.5 ms. 50 ms is about
+3× that p95, to leave room for slower
 production hardware and for waking from hibernation (the object is created again and reads its
 socket attachments).
 
@@ -192,10 +193,10 @@ clients are faster.
   a replaced socket could still send emotes.
 - Why the reset: without it, a client that ignores the close frame keeps a half-open socket, and
   every frame it sends is still delivered to the object (measured: 1,918 frames in 60 s, the
-  connection never ended). With it, the connection ends about 70-100 ms after the close and nothing
-  more arrives (`scripts/flood-check.mjs`). The cost: the other players in that channel are
-  disconnected and reconnect once (each reconnect is 1 Worker request, 1-2 Durable Object requests,
-  1 row read). One character can cause that at most once per 5 minutes.
+  connection never ended). With it, the connection ended 49-159 ms after the close (Inspector,
+  loopback, 5 cases) and nothing more arrives (`scripts/flood-check.mjs`). The cost: the other
+  players in that channel are disconnected and reconnect once (each reconnect is 1 Worker request,
+  1-2 Durable Object requests, 1 row read). One character can cause that at most once per 5 minutes.
 
 **What one client can still use** (bounds from the limits above; rates measured locally):
 
@@ -214,7 +215,9 @@ none configured (each changes the account):
 1. **Custom domain, WAF rate limiting rule, `workers_dev: false`.**
    - The Free plan allows 1 rule, counting by IP, with a 10 s period and a 10 s mitigation timeout
      ([WAF rate limiting rules](https://developers.cloudflare.com/waf/rate-limiting-rules/)).
-   - Rules are created "for a zone", so the rule needs a custom domain.
+   - The page's setup guides create the rule on a zone (a domain added to Cloudflare); the
+     workers.dev address is not a zone of this account, so the rule needs a custom domain
+     (inferred).
    - Blocked requests never reach the Worker (inferred), so they do not count.
    - Example, 10 requests per 10 s per IP on `/api/`: an IP gets at most about 10 requests per
      20 s (10 s counting, then a 10 s block), which is 43,200 a day (model). One client then needs at
@@ -244,8 +247,8 @@ none configured (each changes the account):
 ## CPU (unverified until deploy)
 
 Workers Free allows 10 ms of CPU time per request. Local wall time per API request (includes
-local D1 and the network stack, not CPU): median 28.8 ms,
-p95 63.6 ms, max 74.2 ms. The progress formula,
+local D1 and the network stack, not CPU): median 31.7 ms,
+p95 46.6 ms, max 47.2 ms. The progress formula,
 the heaviest computation, takes under 4 µs per claim even for 12 h
 (`test/unit/progress-bench.test.ts`). Production CPU time is unverified until deploy.
 
@@ -255,8 +258,11 @@ the heaviest computation, takes under 4 µs per claim even for 12 h
   the Worker limits requests per IP. A Cloudflare rate-limiting rule would help (account change,
   not done). Guest creation is capped per IP per hour and per day (`GUEST_LIMIT_PER_IP_HOUR`,
   `GUEST_LIMIT_PER_DAY`), so new characters cannot fill the D1 write allowance.
-- When a limit is reached, Workers answers 429 for `/api/*` and the D1 queries fail until 00:00
-  UTC; the game shows "server busy" and keeps every character.
+- When the daily Worker request limit is reached, "Cloudflare returns **Error 1027**" instead of
+  running the Worker until 00:00 UTC (a Worker on a route can instead fail open, bypassing the
+  Worker) ([limits](https://developers.cloudflare.com/workers/platform/limits/)). When a D1 limit is
+  reached, the D1 queries fail until 00:00 UTC. The client shows "server busy" for any answer that
+  is not the API's JSON, and every character is kept.
 
 ## Sources (read 2026-12-06)
 

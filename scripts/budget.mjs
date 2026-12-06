@@ -569,8 +569,9 @@ Documented billing, from Cloudflare's
 pages (read 2026-12-06):
 
 - "Durable Objects are billed for compute duration (wall-clock time) while the Durable Object is
-  actively running"; "A Durable Object incurs duration charges when it is actively executing
-  JavaScript".
+  actively running or is idle in memory but unable to hibernate." "A Durable Object incurs duration
+  charges when it is actively executing JavaScript — either handling a request or running event
+  handlers — or when it is idle but does not meet the conditions for hibernation."
 - "Durable Objects that are idle and eligible for hibernation are not billed for duration" …
   "even before the runtime has hibernated them."
 - Duration is charged for "the 128 MB of memory your Durable Object is allocated, regardless of
@@ -668,10 +669,10 @@ clients are faster.
   a replaced socket could still send emotes.
 - Why the reset: without it, a client that ignores the close frame keeps a half-open socket, and
   every frame it sends is still delivered to the object (measured: 1,918 frames in 60 s, the
-  connection never ended). With it, the connection ends about 70-100 ms after the close and nothing
-  more arrives (\`scripts/flood-check.mjs\`). The cost: the other players in that channel are
-  disconnected and reconnect once (each reconnect is 1 Worker request, 1-2 Durable Object requests,
-  1 row read). One character can cause that at most once per 5 minutes.
+  connection never ended). With it, the connection ended 49-159 ms after the close (Inspector,
+  loopback, 5 cases) and nothing more arrives (\`scripts/flood-check.mjs\`). The cost: the other
+  players in that channel are disconnected and reconnect once (each reconnect is 1 Worker request,
+  1-2 Durable Object requests, 1 row read). One character can cause that at most once per 5 minutes.
 
 **What one client can still use** (bounds from the limits above; rates measured locally):
 
@@ -690,7 +691,9 @@ none configured (each changes the account):
 1. **Custom domain, WAF rate limiting rule, \`workers_dev: false\`.**
    - The Free plan allows 1 rule, counting by IP, with a 10 s period and a 10 s mitigation timeout
      ([WAF rate limiting rules](https://developers.cloudflare.com/waf/rate-limiting-rules/)).
-   - Rules are created "for a zone", so the rule needs a custom domain.
+   - The page's setup guides create the rule on a zone (a domain added to Cloudflare); the
+     workers.dev address is not a zone of this account, so the rule needs a custom domain
+     (inferred).
    - Blocked requests never reach the Worker (inferred), so they do not count.
    - Example, 10 requests per 10 s per IP on \`/api/\`: an IP gets at most about 10 requests per
      20 s (10 s counting, then a 10 s block), which is 43,200 a day (model). One client then needs at
@@ -731,8 +734,11 @@ the heaviest computation, takes under 4 µs per claim even for 12 h
   the Worker limits requests per IP. A Cloudflare rate-limiting rule would help (account change,
   not done). Guest creation is capped per IP per hour and per day (\`GUEST_LIMIT_PER_IP_HOUR\`,
   \`GUEST_LIMIT_PER_DAY\`), so new characters cannot fill the D1 write allowance.
-- When a limit is reached, Workers answers 429 for \`/api/*\` and the D1 queries fail until 00:00
-  UTC; the game shows "server busy" and keeps every character.
+- When the daily Worker request limit is reached, "Cloudflare returns **Error 1027**" instead of
+  running the Worker until 00:00 UTC (a Worker on a route can instead fail open, bypassing the
+  Worker) ([limits](https://developers.cloudflare.com/workers/platform/limits/)). When a D1 limit is
+  reached, the D1 queries fail until 00:00 UTC. The client shows "server busy" for any answer that
+  is not the API's JSON, and every character is kept.
 
 ## Sources (read 2026-12-06)
 
