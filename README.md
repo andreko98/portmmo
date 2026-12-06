@@ -111,7 +111,8 @@ character:
 - Claims: 1 per 60 s. Refused requests write nothing to D1.
 - Channel messages: 6 at once, then 1 per 3 s per socket. One more closes the socket (code 4003),
   blocks the character from every channel for 5 minutes and resets that channel object, so the
-  other players there reconnect once.
+  other players there reconnect once. A socket the server already closed (another tab joined, or a
+  zone change) gets the same cut-off after 6 more messages.
 
 That keeps one character under about 4,634 D1 rows written a day (4.6 % of the free limit) and
 makes WebSocket messages cost about what a normal player sends. What code cannot limit is the

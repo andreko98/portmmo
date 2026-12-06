@@ -39,10 +39,10 @@ New player (first day): `GET /api/ws 101` ×11, `POST /api/buy 200` ×1, `POST /
 | -------------------------------------------------------------------- | ---------------- | ---------------------- |
 | Worker requests (API + WebSocket upgrades)                           | 23               | 24                     |
 | D1 rows read                                                         | 30               | 36                     |
-| D1 rows written                                                      | 7                | 13                     |
+| D1 rows written                                                      | 7                | 15                     |
 | Durable Object requests (lobby upgrades, drops from the old channel) | 10               | 13                     |
 | Incoming WebSocket messages (emotes + closes)                        | 30               | 31                     |
-| Outgoing WebSocket messages received (free)                          | 80               | 80                     |
+| Outgoing WebSocket messages received (free)                          | 77               | 80                     |
 | Durable Object SQL rows read (upper bound)                           | 10               | 13                     |
 | Durable Object SQL rows written                                      | 0                | 0                      |
 | Durable Object events (wake-ups, for the duration model)             | 40               | 44                     |
@@ -76,7 +76,7 @@ New players only (every player on their first day; the worst case for D1 writes)
 | DO requests, messages 20:1 (documented)    | 14.55          | 100,000   | 5,154                       |
 | DO duration, 50 ms per event (GB-s, model) | 0.28           | 13,000    | 34,623                      |
 | D1 rows read                               | 36             | 5,000,000 | 104,166                     |
-| D1 rows written                            | 13             | 100,000   | 5,769                       |
+| D1 rows written                            | 15             | 100,000   | 5,000                       |
 | DO SQL rows read                           | 13             | 5,000,000 | 288,461                     |
 | DO SQL rows written                        | 0              | 100,000   | no limit reached            |
 
@@ -115,9 +115,9 @@ pages (read 2026-12-06):
 **Assumption: 50 ms of billed time per event.** An event is anything the channel
 object handles: a join (upgrade), a drop from the old channel, an emote, a close. Derivation: in this
 run the local emote round trip (client → channel → client: the handler plus the loopback network and
-the test client) has a median of 4.2 ms and a
-p95 of 10.7 ms. 50 ms is about
-4.7× that p95, to leave room for slower
+the test client) has a median of 4.6 ms and a
+p95 of 15 ms. 50 ms is about
+3.3× that p95, to leave room for slower
 production hardware and for waking from hibernation (the object is created again and reads its
 socket attachments).
 
@@ -171,11 +171,12 @@ limits below, plus `scripts/flood-check.mjs`. These are loopback rates: over the
 sequential client is slower (about 20 requests/s at a 50 ms round trip, inferred), and parallel
 clients are faster.
 
-| One client, 10 s                          | Before                                    | After                                                             |
-| ----------------------------------------- | ----------------------------------------- | ----------------------------------------------------------------- |
-| Zone toggles                              | 481 accepted, 481 D1 rows written         | 10 accepted (10 rows), then 429 `too_many_actions` writing 0 rows |
-| Claims inside the cooldown                | 574 × 429, 0 rows written                 | 695 × 429, 0 rows written                                         |
-| 3,000 emote messages queued on one socket | all 3,000 delivered and answered in 1.3 s | 6 answered, close 4003, channel reset, joins refused for 5 min    |
+| One client, 10 s                                                                               | Before                                                                        | After                                                                                         |
+| ---------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| Zone toggles                                                                                   | 481 accepted, 481 D1 rows written                                             | 10 accepted (10 rows), then 429 `too_many_actions` writing 0 rows                             |
+| Claims inside the cooldown                                                                     | 574 × 429, 0 rows written                                                     | 695 × 429, 0 rows written                                                                     |
+| 3,000 emote messages queued on one socket                                                      | all 3,000 delivered and answered in 1.3 s                                     | 6 answered, close 4003, channel reset, joins refused for 5 min                                |
+| A raw client keeps sending every 5 ms on a socket the server closed after a zone change (4002) | all 642 frames delivered to the old channel, connection never ended, no block | 7 delivered (6 change nothing, the 7th is cut off), connection ended, joins refused for 5 min |
 
 **Limits in code, per character:**
 
@@ -185,6 +186,10 @@ clients are faster.
 - Channel messages: 6 at once, then 1 per 3 s per socket; every message counts, valid or not. One
   more closes the socket with 4003, writes a 5-minute block to D1 (1 row) and resets the channel
   object. While blocked, a join reads 1 row and makes no Durable Object request.
+- A socket the server already closed (replaced by a newer join of the same character, or moved by
+  a zone change) may still deliver 6 frames, which change nothing (frames in flight); one more gets
+  the same cut-off. Before, such a socket's frames were all delivered and ignored without limit, and
+  a replaced socket could still send emotes.
 - Why the reset: without it, a client that ignores the close frame keeps a half-open socket, and
   every frame it sends is still delivered to the object (measured: 1,918 frames in 60 s, the
   connection never ended). With it, the connection ends about 70-100 ms after the close and nothing
@@ -194,11 +199,11 @@ clients are faster.
 
 **What one client can still use** (bounds from the limits above; rates measured locally):
 
-| Free limit (per day)              | Most one character can use                                                                        | Time for one client to use all of it                                                                                                                                                     |
-| --------------------------------- | ------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| D1 rows written (100,000)         | about 4,634: claims 1,440 + changes 1,450 + channel records 1,450 + flood blocks 288 + creation 6 | One character: never in a day (4.6 %). One IP creating 5 characters an hour: about 13.8 h (model). 1,000 characters (the daily creation cap, 200 IPs at 5 an hour): about 23 min (model) |
-| Durable Object requests (100,000) | messages: 6, then 1 per 3 s per socket; joins: 1 each                                             | Joins one at a time: 11.7/s (measured), about 2.4 h. Every join is also a Worker request, so this limit no longer falls before the Worker one                                            |
-| Worker requests (100,000)         | not limited in code                                                                               | About 24 min at 69 refused claims/s (measured); about 1.4 h at 20/s (inferred)                                                                                                           |
+| Free limit (per day)              | Most one character can use                                                                                    | Time for one client to use all of it                                                                                                                                                     |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| D1 rows written (100,000)         | about 4,634: claims 1,440 + changes 1,450 + channel records 1,450 + flood blocks 288 + creation 6             | One character: never in a day (4.6 %). One IP creating 5 characters an hour: about 13.8 h (model). 1,000 characters (the daily creation cap, 200 IPs at 5 an hour): about 23 min (model) |
+| Durable Object requests (100,000) | messages: 6, then 1 per 3 s on the open socket, and at most 6 on each socket the server closed; joins: 1 each | Joins one at a time: 11.7/s (measured), about 2.4 h. Every join is also a Worker request, so this limit no longer falls before the Worker one                                            |
+| Worker requests (100,000)         | not limited in code                                                                                           | About 24 min at 69 refused claims/s (measured); about 1.4 h at 20/s (inferred)                                                                                                           |
 
 **Residual risk: Worker requests.** Every request that reaches the Worker counts, accepted or refused,
 so code cannot cap them. It can only make refused ones cheap: they write nothing and read at most the
@@ -239,8 +244,8 @@ none configured (each changes the account):
 ## CPU (unverified until deploy)
 
 Workers Free allows 10 ms of CPU time per request. Local wall time per API request (includes
-local D1 and the network stack, not CPU): median 25.8 ms,
-p95 38.3 ms, max 50.7 ms. The progress formula,
+local D1 and the network stack, not CPU): median 28.8 ms,
+p95 63.6 ms, max 74.2 ms. The progress formula,
 the heaviest computation, takes under 4 µs per claim even for 12 h
 (`test/unit/progress-bench.test.ts`). Production CPU time is unverified until deploy.
 

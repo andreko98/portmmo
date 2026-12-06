@@ -2,6 +2,7 @@
 import { evictDurableObject, runInDurableObject } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { afterEach, describe, expect, it } from 'vitest';
+import { MESSAGE_BURST, type ZoneChannel } from '../../src/worker/channel';
 import { prod, TestClock } from './helpers';
 import { channel, closeAll, connect, join, openSockets, sleep, type Player } from './ws';
 
@@ -432,5 +433,67 @@ describe('message flood', () => {
     console.log(`flood-paced ${JSON.stringify({ sent, handled })}`);
     expect(a.client.closeCode).toBe(4003);
     expect(sent).toBeLessThan(30);
+  });
+
+  // A raw client can ignore the server's close frame and keep sending: over TCP the runtime still
+  // delivers every frame of a socket the server closed (measured: 642 of 642 frames after a 4002, and
+  // a replaced socket's emotes still reached the channel). The test client cannot send after a close,
+  // so these tests deliver the frames to the handler directly, in the same turn as the close.
+  const frames = async (
+    p: Player,
+    n: number,
+    close: (instance: ZoneChannel, ws: WebSocket) => WebSocket | void,
+  ) => {
+    let opened: WebSocket | void = undefined;
+    await runInDurableObject(
+      channel('meadow', p.welcome.ch),
+      async (instance: ZoneChannel, state) => {
+        const ws = state
+          .getWebSockets()
+          .find((s) => (s.deserializeAttachment() as { pid: string }).pid === p.welcome.you)!;
+        opened = close(instance, ws);
+        const handled: unknown[] = [];
+        for (let i = 0; i < n; i++) handled.push(instance.webSocketMessage(ws, EMOTE));
+        await Promise.allSettled(handled);
+      },
+    ).catch(() => {}); // the reset ends this call too
+    return opened as WebSocket | void;
+  };
+  const EMOTE = '{"t":"emote","id":"wave"}';
+
+  it('a socket moved out by a zone change that keeps sending gets the same cut-off', async () => {
+    const a = await join('meadow');
+    const b = await join('meadow');
+    await frames(a, 50, (instance) => void instance.drop(guestId(a)));
+    expect(await blockedUntil(a)).toBeGreaterThan(Date.now() + 4 * 60_000);
+    expect(await until(() => b.client.closed)).toBe(true); // the channel reset
+  });
+
+  it('a replaced socket reaches nobody; a few frames in flight are tolerated', async () => {
+    const a = await join('meadow');
+    const b = await join('meadow');
+    const again = await frames(a, MESSAGE_BURST, (instance, ws) => {
+      const { player } = ws.deserializeAttachment() as { player: unknown };
+      const joined = instance.fetch(
+        new Request('https://channel.internal/join', {
+          headers: {
+            Upgrade: 'websocket',
+            'x-portmmo-player': JSON.stringify(player),
+            'x-portmmo-channel': JSON.stringify({ zone: 'meadow', n: a.welcome.ch }),
+          },
+        }),
+      );
+      joined.webSocket!.accept();
+      return joined.webSocket!; // the same character joined again: ws is closed with 4001
+    });
+    expect(await b.client.next((m) => m.t === 'leave')).toEqual({ t: 'leave', pid: a.welcome.you });
+    await sleep(200);
+    expect(b.client.of('emote')).toEqual([]);
+    expect(b.client.closed).toBe(false);
+    expect(await blockedUntil(a)).toBe(0);
+    // The new socket belongs to the channel object's context: close it there.
+    await runInDurableObject(channel('meadow', a.welcome.ch), () =>
+      again!.close(1000, 'test done'),
+    );
   });
 });

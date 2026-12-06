@@ -652,6 +652,7 @@ clients are faster.
 | Zone toggles | 481 accepted, 481 D1 rows written | 10 accepted (10 rows), then 429 \`too_many_actions\` writing 0 rows |
 | Claims inside the cooldown | 574 × 429, 0 rows written | 695 × 429, 0 rows written |
 | 3,000 emote messages queued on one socket | all 3,000 delivered and answered in 1.3 s | 6 answered, close 4003, channel reset, joins refused for 5 min |
+| A raw client keeps sending every 5 ms on a socket the server closed after a zone change (4002) | all 642 frames delivered to the old channel, connection never ended, no block | 7 delivered (6 change nothing, the 7th is cut off), connection ended, joins refused for 5 min |
 
 **Limits in code, per character:**
 
@@ -661,6 +662,10 @@ clients are faster.
 - Channel messages: 6 at once, then 1 per 3 s per socket; every message counts, valid or not. One
   more closes the socket with 4003, writes a 5-minute block to D1 (1 row) and resets the channel
   object. While blocked, a join reads 1 row and makes no Durable Object request.
+- A socket the server already closed (replaced by a newer join of the same character, or moved by
+  a zone change) may still deliver 6 frames, which change nothing (frames in flight); one more gets
+  the same cut-off. Before, such a socket's frames were all delivered and ignored without limit, and
+  a replaced socket could still send emotes.
 - Why the reset: without it, a client that ignores the close frame keeps a half-open socket, and
   every frame it sends is still delivered to the object (measured: 1,918 frames in 60 s, the
   connection never ended). With it, the connection ends about 70-100 ms after the close and nothing
@@ -673,7 +678,7 @@ clients are faster.
 | Free limit (per day) | Most one character can use | Time for one client to use all of it |
 | --- | --- | --- |
 | D1 rows written (100,000) | about 4,634: claims 1,440 + changes 1,450 + channel records 1,450 + flood blocks 288 + creation 6 | One character: never in a day (4.6 %). One IP creating 5 characters an hour: about 13.8 h (model). 1,000 characters (the daily creation cap, 200 IPs at 5 an hour): about 23 min (model) |
-| Durable Object requests (100,000) | messages: 6, then 1 per 3 s per socket; joins: 1 each | Joins one at a time: 11.7/s (measured), about 2.4 h. Every join is also a Worker request, so this limit no longer falls before the Worker one |
+| Durable Object requests (100,000) | messages: 6, then 1 per 3 s on the open socket, and at most 6 on each socket the server closed; joins: 1 each | Joins one at a time: 11.7/s (measured), about 2.4 h. Every join is also a Worker request, so this limit no longer falls before the Worker one |
 | Worker requests (100,000) | not limited in code | About 24 min at 69 refused claims/s (measured); about 1.4 h at 20/s (inferred) |
 
 **Residual risk: Worker requests.** Every request that reaches the Worker counts, accepted or refused,

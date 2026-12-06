@@ -8,7 +8,9 @@
 // blocked_until is written to D1 once, so the lobby refuses its joins without calling any channel.
 // Then the object resets itself: a client that ignores the close frame would otherwise keep a
 // half-open socket whose every message is still delivered (and billed). The other players in the
-// channel reconnect.
+// channel reconnect. A socket the server already closed (replaced, moved) can stay half-open the same
+// way: it may deliver a burst of frames still in flight, which change nothing; one more gets the same
+// cut-off.
 import { DurableObject } from 'cloudflare:workers';
 import type { PublicPlayer } from '../shared/api';
 import { EMOTES } from '../shared/content';
@@ -37,8 +39,12 @@ interface Attachment {
   lastEmoteAt: number;
   /** Message budget state (ms, generic cell rate algorithm): every message counts, valid or not. */
   msgTat?: number;
-  /** Set when the server removed the socket (drop, flood); its later events change nothing. */
+  /** Set when the server closed the socket (replaced, moved, cut off); its frames change nothing. */
   gone?: boolean;
+  /** Frames received after the server closed the socket. */
+  late?: number;
+  /** Set when the socket is being cut off; the object reset follows. */
+  cut?: boolean;
 }
 
 function attachment(ws: WebSocket): Attachment | null {
@@ -97,6 +103,8 @@ export class ZoneChannel extends DurableObject<Env> {
     let lastEmoteAt = Math.max(this.storedEmoteAt(player.guestId), carried > 0 ? carried : 0);
     for (const { ws, a } of previous) {
       lastEmoteAt = Math.max(lastEmoteAt, a.lastEmoteAt);
+      this.broadcast({ t: 'leave', pid: a.pid }, ws);
+      ws.serializeAttachment({ ...a, gone: true });
       ws.close(4001, 'replaced');
     }
     const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
@@ -125,8 +133,14 @@ export class ZoneChannel extends DurableObject<Env> {
 
   override webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void | Promise<void> {
     const found = attachment(ws);
-    if (!found || found.gone) return;
+    if (!found || found.cut) return;
     const now = Date.now();
+    if (found.gone) {
+      // The client ignores the close: a burst of frames in flight is fine, one more is cut off.
+      const late = (found.late ?? 0) + 1;
+      if (late > MESSAGE_BURST) return this.cutOff(ws, found, now);
+      return ws.serializeAttachment({ ...found, late });
+    }
     const msgTat = Math.max(found.msgTat ?? 0, now) + EMOTE_COOLDOWN_MS;
     if (msgTat - now > MESSAGE_BURST * EMOTE_COOLDOWN_MS) return this.cutOff(ws, found, now);
     const a = { ...found, msgTat };
@@ -186,8 +200,12 @@ export class ZoneChannel extends DurableObject<Env> {
   /** Closes a socket that sent more than the burst allows; the character is blocked everywhere. */
   private async cutOff(ws: WebSocket, a: Attachment, now: number): Promise<void> {
     this.leave(ws);
-    ws.serializeAttachment({ ...a, gone: true });
-    ws.close(4003, 'too_many_messages');
+    ws.serializeAttachment({ ...a, gone: true, cut: true });
+    try {
+      ws.close(4003, 'too_many_messages');
+    } catch {
+      // already closed by the server (replaced, moved)
+    }
     try {
       await this.env.DB.prepare('UPDATE characters SET blocked_until = ? WHERE id = ?')
         .bind(now + FLOOD_BLOCK_MS, a.player.guestId)
