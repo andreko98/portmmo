@@ -20,7 +20,8 @@
     "launch": "node scripts/serve.mjs start",
     "doctor": "node scripts/doctor.mjs",
     "stop": "node scripts/serve.mjs stop",
-    "e2e": "node scripts/e2e.mjs"
+    "e2e": "node scripts/e2e.mjs",
+    "budget": "node scripts/budget.mjs --write docs/budget.md"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "1.10.3",

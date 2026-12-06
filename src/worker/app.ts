@@ -136,10 +136,15 @@ function limit(value: string | undefined, fallback: number): number {
   return Number.isInteger(n) && n >= 0 ? n : fallback;
 }
 
-const QUOTA_UPSERT = `INSERT INTO guest_quota (bucket, period, count) VALUES (?, ?, 1)
+/**
+ * Takes one slot of a quota bucket atomically: returns the new count, or no row (and writes nothing)
+ * when the bucket is already full in this period. A new period starts again at 1.
+ */
+const QUOTA_TAKE = `INSERT INTO guest_quota (bucket, period, count) VALUES (?, ?, 1)
   ON CONFLICT(bucket) DO UPDATE SET
     count = CASE WHEN period = excluded.period THEN count + 1 ELSE 1 END,
     period = excluded.period
+  WHERE period <> excluded.period OR count < ?
   RETURNING count`;
 
 /** "Play": returns the cookie's character, or creates one within the per-day and per-IP limits. */
@@ -155,25 +160,25 @@ async function createGuest(c: Context): Promise<Response> {
   const realNow = Date.now();
   const hour = Math.floor(realNow / 3_600_000);
   const day = Math.floor(hour / 24);
+  const refuse = (scope: 'day' | 'ip') => {
+    const periodMs = scope === 'day' ? 86_400_000 : 3_600_000;
+    const period = scope === 'day' ? day : hour;
+    const retryAfterS = Math.ceil(((period + 1) * periodMs - realNow) / 1000);
+    return json({ error: 'too_many_guests', scope, retryAfterS }, 429, {
+      'Retry-After': String(retryAfterS),
+    });
+  };
+  // The IP slot is taken first, so attempts refused per IP never use the shared day quota, and a
+  // full bucket costs a read and no write.
+  const perDay = limit(env.GUEST_LIMIT_PER_DAY, 1000);
+  const perIp = limit(env.GUEST_LIMIT_PER_IP_HOUR, 5);
+  if (perDay === 0) return refuse('day');
+  if (perIp === 0) return refuse('ip');
   const ip = request.headers.get('CF-Connecting-IP') ?? 'unknown';
-  const counts = await db.batch<{ count: number }>([
-    { sql: QUOTA_UPSERT, args: ['day', day] },
-    { sql: QUOTA_UPSERT, args: [`ip:${await ipBucket(keys, ip)}`, hour] },
-  ]);
-  const perDay = counts[0]?.[0];
-  const perIp = counts[1]?.[0];
-  if ((perDay?.count ?? 0) > limit(env.GUEST_LIMIT_PER_DAY, 1000)) {
-    const retryAfterS = Math.ceil(((day + 1) * 86_400_000 - realNow) / 1000);
-    return json({ error: 'too_many_guests', scope: 'day', retryAfterS }, 429, {
-      'Retry-After': String(retryAfterS),
-    });
-  }
-  if ((perIp?.count ?? 0) > limit(env.GUEST_LIMIT_PER_IP_HOUR, 5)) {
-    const retryAfterS = Math.ceil(((hour + 1) * 3_600_000 - realNow) / 1000);
-    return json({ error: 'too_many_guests', scope: 'ip', retryAfterS }, 429, {
-      'Retry-After': String(retryAfterS),
-    });
-  }
+  const ipSlot = await db.first(QUOTA_TAKE, `ip:${await ipBucket(keys, ip)}`, hour, perIp);
+  if (!ipSlot) return refuse('ip');
+  const daySlot = await db.first(QUOTA_TAKE, 'day', day, perDay);
+  if (!daySlot) return refuse('day');
   const id = newGuestId();
   const row = newCharacter(id, deps.now(id));
   await db.run(

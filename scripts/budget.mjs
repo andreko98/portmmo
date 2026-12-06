@@ -1,0 +1,614 @@
+// Budget bot (brief item 9, addition A2). Plays a new player's first day and a returning player's
+// day for several concurrent players against a running dev server (`npm run launch`), counts every
+// billable unit per player, and writes docs/budget.md with the projected daily players per Workers
+// Free limit.
+//
+//   node scripts/budget.mjs [--base http://127.0.0.1:8790] [--players 3] [--visits 5] [--emotes 20]
+//                           [--reconnects 1] [--headroom 0.25] [--write docs/budget.md]
+//
+// Sources of each number:
+// - Worker requests: counted by the bot (every /api call and every WebSocket upgrade; the test clock
+//   route exists only on the dev server and is not counted).
+// - D1 rows read/written: the dev server's x-portmmo-usage header (D1 meta.rows_read/rows_written)
+//   and, for upgrades, the `usage` field of the channel's welcome message.
+// - Durable Object requests: channel fetches made by the lobby (usage.doRequests) plus incoming
+//   WebSocket messages counted by the bot (emotes, and closes counted as messages to be safe).
+// - Durable Object SQL rows: per-operation costs measured by test/worker/channel-cost.test.ts.
+// - Durable Object duration: a model from the documented billing rules (no local measurement exists).
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { parseArgs } from 'node:util';
+
+const { values } = parseArgs({
+  options: {
+    base: { type: 'string', default: 'http://127.0.0.1:8790' },
+    players: { type: 'string', default: '3' },
+    visits: { type: 'string', default: '5' },
+    emotes: { type: 'string', default: '20' },
+    reconnects: { type: 'string', default: '1' },
+    headroom: { type: 'string', default: '0.25' },
+    write: { type: 'string' },
+  },
+});
+const base = values.base;
+const PLAYERS = Number(values.players);
+const VISITS = Number(values.visits);
+const EMOTES_PER_DAY = Number(values.emotes);
+const RECONNECTS_PER_VISIT = Number(values.reconnects);
+const HEADROOM = Number(values.headroom);
+const EMOTE_GAP_MS = 3100; // the channel allows one emote per 3 s per player
+const DAY_MS = 24 * 3_600_000;
+const ws = base.replace(/^http/, 'ws');
+
+// Workers Free limits (developers.cloudflare.com, read 2026-12-06; see docs/budget.md for quotes).
+const FREE = {
+  workerRequests: 100_000,
+  doRequests: 100_000,
+  doDurationGbS: 13_000,
+  d1RowsRead: 5_000_000,
+  d1RowsWritten: 100_000,
+  doSqlRowsRead: 5_000_000,
+  doSqlRowsWritten: 100_000,
+};
+const DO_MEMORY_GB = 0.128; // "128 MB of memory your Durable Object is allocated"
+const HIBERNATE_AFTER_S = 10; // "after 10 seconds of inactivity"
+// Per-operation SQL cost of the channel object, from test/worker/channel-cost.test.ts output.
+const CHANNEL_SQL = { joinRead: 1, recentLeave: { read: 2, written: 5 } };
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function newMeter() {
+  return {
+    workerRequests: 0,
+    apiCalls: {},
+    d1RowsRead: 0,
+    d1RowsWritten: 0,
+    doFetches: 0,
+    wsIncoming: 0,
+    wsOutgoingReceived: 0,
+    doSqlRowsRead: 0,
+    doSqlRowsWritten: 0,
+    doEvents: 0,
+    apiMs: [],
+    emoteEchoMs: [],
+  };
+}
+
+class Player {
+  constructor(index) {
+    this.index = index;
+    this.cookie = '';
+    this.meter = newMeter();
+    this.name = '';
+    this.socket = null;
+  }
+
+  async api(method, path, body, { count = true } = {}) {
+    const headers = { Origin: base };
+    if (this.cookie) headers.Cookie = this.cookie;
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    const started = performance.now();
+    const response = await fetch(`${base}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const ms = performance.now() - started;
+    const setCookie = response.headers.get('set-cookie');
+    if (setCookie) this.cookie = setCookie.split(';')[0];
+    const data = await response.json().catch(() => null);
+    if (count) {
+      const m = this.meter;
+      m.workerRequests += 1;
+      const key = `${method} ${path} ${response.status}`;
+      m.apiCalls[key] = (m.apiCalls[key] ?? 0) + 1;
+      const usage = JSON.parse(response.headers.get('x-portmmo-usage') ?? 'null');
+      if (!usage) throw new Error(`no usage header on ${key}: is this the dev server?`);
+      m.d1RowsRead += usage.d1RowsRead;
+      m.d1RowsWritten += usage.d1RowsWritten;
+      m.doFetches += usage.doRequests;
+      m.apiMs.push(ms);
+    }
+    return { status: response.status, body: data };
+  }
+
+  advance(ms) {
+    return this.api('POST', '/api/dev/clock', { advanceMs: ms }, { count: false });
+  }
+
+  /** Opens the channel socket and resolves with the welcome message. */
+  open() {
+    const m = this.meter;
+    m.workerRequests += 1;
+    m.apiCalls['GET /api/ws 101'] = (m.apiCalls['GET /api/ws 101'] ?? 0) + 1;
+    const socket = new WebSocket(`${ws}/api/ws`, {
+      headers: { Origin: base, Cookie: this.cookie },
+    });
+    const state = { socket, lastEmoteAt: 0, waiting: null };
+    this.socket = state;
+    return new Promise((resolveOpen, reject) => {
+      socket.onerror = () => reject(new Error('socket error'));
+      socket.onmessage = (event) => {
+        const message = JSON.parse(String(event.data));
+        if (message.t === 'welcome') {
+          m.d1RowsRead += message.usage.d1RowsRead;
+          m.d1RowsWritten += message.usage.d1RowsWritten;
+          m.doFetches += message.usage.doRequests;
+          m.doEvents += message.usage.doRequests;
+          // Upper bound: every join reads the recent-emote row (0 when the table does not exist).
+          m.doSqlRowsRead += CHANNEL_SQL.joinRead;
+          state.you = message.you;
+          resolveOpen(message);
+          return;
+        }
+        m.wsOutgoingReceived += 1;
+        if (message.t === 'emote' && message.from === state.you && state.waiting) {
+          state.waiting(message);
+        }
+        if (message.t === 'error' && state.waiting) state.waiting(message);
+      };
+    });
+  }
+
+  async emote(id) {
+    const state = this.socket;
+    const m = this.meter;
+    const echoed = new Promise((r) => (state.waiting = r));
+    const started = performance.now();
+    state.socket.send(JSON.stringify({ t: 'emote', id }));
+    m.wsIncoming += 1;
+    m.doEvents += 1;
+    state.lastEmoteAt = Date.now();
+    const reply = await echoed;
+    state.waiting = null;
+    if (reply.t === 'emote') m.emoteEchoMs.push(performance.now() - started);
+    return reply;
+  }
+
+  async close() {
+    const state = this.socket;
+    const m = this.meter;
+    if (Date.now() - state.lastEmoteAt < 3000) {
+      m.doSqlRowsRead += CHANNEL_SQL.recentLeave.read;
+      m.doSqlRowsWritten += CHANNEL_SQL.recentLeave.written;
+    }
+    const closed = new Promise((r) => (state.socket.onclose = r));
+    state.socket.close(1000, 'bye');
+    m.wsIncoming += 1; // the close frame wakes the object; counted as an incoming message
+    m.doEvents += 1;
+    await closed;
+    this.socket = null;
+  }
+}
+
+const EMOTE_IDS = ['wave', 'smile', 'good_hunt', 'thanks', 'hi', 'heart'];
+
+/** One day: `VISITS` visits evenly spread over 24 h of game time. */
+async function playDay(player, { firstDay }) {
+  const emotesPerVisit = Math.round(EMOTES_PER_DAY / VISITS);
+  const gap = DAY_MS / VISITS;
+  let equipped = false;
+  for (let visit = 0; visit < VISITS; visit++) {
+    const play = await player.api('POST', '/api/guest', {});
+    if (play.status !== (firstDay && visit === 0 ? 201 : 200)) {
+      throw new Error(`guest -> ${play.status} ${JSON.stringify(play.body)}`);
+    }
+    player.name = play.body.state.name;
+    let state = play.body.state;
+    await player.open();
+    if (firstDay && visit === 0) {
+      const zone = await player.api('POST', '/api/zone', { zone: 'meadow' });
+      if (zone.status !== 200) throw new Error(`zone -> ${zone.status}`);
+      await player.close();
+      await player.open();
+    } else {
+      const claim = await player.api('POST', '/api/claim', {});
+      if (claim.status !== 200) throw new Error(`claim -> ${claim.status}`);
+      state = claim.body.state;
+      if (visit === 2) {
+        // one mistaken second claim per day: refused with 429, pays nothing
+        const again = await player.api('POST', '/api/claim', {});
+        if (again.status !== 429) throw new Error(`second claim -> ${again.status}`);
+      }
+    }
+    if (!equipped && (state.inventory.hopper_fang ?? 0) > 0) {
+      // one gear change per day: equip the drop on day 1, take it off on day 2
+      const item = state.weapon ? null : 'hopper_fang';
+      const equip = await player.api('POST', '/api/equip', { slot: 'weapon', item });
+      if (equip.status !== 200) throw new Error(`equip -> ${equip.status}`);
+      equipped = true;
+    }
+    for (let e = 0; e < emotesPerVisit; e++) {
+      if (e === Math.floor(emotesPerVisit / 2)) {
+        for (let r = 0; r < RECONNECTS_PER_VISIT; r++) {
+          await player.close(); // a network blip: the client reconnects
+          await player.open();
+        }
+      }
+      const reply = await player.emote(EMOTE_IDS[(visit + e) % EMOTE_IDS.length]);
+      if (reply.t !== 'emote') throw new Error(`emote -> ${JSON.stringify(reply)}`);
+      await sleep(EMOTE_GAP_MS);
+    }
+    await player.close();
+    await player.advance(gap);
+  }
+}
+
+/** Unit costs of failure paths, measured once with a fresh meter each. */
+async function unitCosts(player) {
+  const measure = async (label, action) => {
+    const saved = player.meter;
+    player.meter = newMeter();
+    await action();
+    const m = player.meter;
+    player.meter = saved;
+    return {
+      label,
+      workerRequests: m.workerRequests,
+      d1RowsRead: m.d1RowsRead,
+      d1RowsWritten: m.d1RowsWritten,
+      doFetches: m.doFetches,
+      wsIncoming: m.wsIncoming,
+      calls: m.apiCalls,
+    };
+  };
+  const units = [];
+  units.push(
+    await measure('Forged cookie (401)', async () => {
+      const real = player.cookie;
+      player.cookie = '__Host-pm=v1.dev.0123456789abcdef0123456789abcdef.1.AAAA';
+      const r = await player.api('GET', '/api/me');
+      player.cookie = real;
+      if (r.status !== 401) throw new Error(`forged -> ${r.status}`);
+    }),
+  );
+  units.push(
+    await measure('Wrong Origin (403)', async () => {
+      const r = await fetch(`${base}/api/claim`, {
+        method: 'POST',
+        headers: { Origin: 'https://evil.example', Cookie: player.cookie },
+      });
+      player.meter.workerRequests += 1;
+      const usage = JSON.parse(r.headers.get('x-portmmo-usage') ?? '{}');
+      player.meter.d1RowsRead += usage.d1RowsRead ?? 0;
+      player.meter.d1RowsWritten += usage.d1RowsWritten ?? 0;
+      player.meter.apiCalls[`POST /api/claim ${r.status}`] = 1;
+      if (r.status !== 403) throw new Error(`origin -> ${r.status}`);
+    }),
+  );
+  units.push(
+    await measure('Reconnect (upgrade + close)', async () => {
+      await player.open();
+      await player.close();
+    }),
+  );
+  units.push(
+    await measure('Visit with 1 unknown emote, 1 emote, 1 rate-limited emote', async () => {
+      await player.open();
+      const bad = await player.emote('dance');
+      const ok = await player.emote('wave');
+      const limited = await player.emote('wave');
+      if (bad.code !== 'bad_emote' || ok.t !== 'emote' || limited.code !== 'rate_limited') {
+        throw new Error(`emote replies ${JSON.stringify([bad, ok, limited])}`);
+      }
+      await sleep(EMOTE_GAP_MS);
+      await player.close();
+    }),
+  );
+  return units;
+}
+
+function summarize(meters) {
+  const keys = [
+    'workerRequests',
+    'd1RowsRead',
+    'd1RowsWritten',
+    'doFetches',
+    'wsIncoming',
+    'wsOutgoingReceived',
+    'doSqlRowsRead',
+    'doSqlRowsWritten',
+    'doEvents',
+  ];
+  const out = {};
+  for (const key of keys) {
+    const list = meters.map((m) => m[key]);
+    out[key] = { max: Math.max(...list), min: Math.min(...list) };
+  }
+  const calls = {};
+  for (const m of meters) {
+    for (const [k, v] of Object.entries(m.apiCalls)) calls[k] = Math.max(calls[k] ?? 0, v);
+  }
+  out.apiCalls = calls;
+  const all = (key) => meters.flatMap((m) => m[key]).sort((a, b) => a - b);
+  const pct = (list, p) => list[Math.min(list.length - 1, Math.floor(p * list.length))];
+  const api = all('apiMs');
+  const echo = all('emoteEchoMs');
+  out.localWallMs = {
+    api: { median: pct(api, 0.5), p95: pct(api, 0.95), max: api.at(-1) },
+    emoteEcho: { median: pct(echo, 0.5), p95: pct(echo, 0.95), max: echo.at(-1) },
+  };
+  return out;
+}
+
+/** Billable units per player-day (worst player) and projected players per Free limit. */
+function project(s) {
+  const doRequests1 = s.doFetches.max + s.wsIncoming.max;
+  const doRequests20 = s.doFetches.max + s.wsIncoming.max / 20;
+  const durationUpper = s.doEvents.max * HIBERNATE_AFTER_S * DO_MEMORY_GB;
+  const rows = [
+    ['Worker requests (API + upgrades)', s.workerRequests.max, FREE.workerRequests],
+    ['DO requests, messages 1:1', doRequests1, FREE.doRequests],
+    ['DO requests, messages 20:1 (documented)', doRequests20, FREE.doRequests],
+    ['DO duration, upper model (GB-s)', durationUpper, FREE.doDurationGbS],
+    ['D1 rows read', s.d1RowsRead.max, FREE.d1RowsRead],
+    ['D1 rows written', s.d1RowsWritten.max, FREE.d1RowsWritten],
+    ['DO SQL rows read', s.doSqlRowsRead.max, FREE.doSqlRowsRead],
+    ['DO SQL rows written', s.doSqlRowsWritten.max, FREE.doSqlRowsWritten],
+  ];
+  return rows.map(([name, perPlayer, limit]) => ({
+    name,
+    perPlayer: Math.round(perPlayer * 100) / 100,
+    limit,
+    players: perPlayer > 0 ? Math.floor((limit * (1 - HEADROOM)) / perPlayer) : Infinity,
+  }));
+}
+
+// ---------------------------------------------------------------- run
+
+const health = await fetch(`${base}/api/health`).then((r) => r.json());
+if (health.status !== 'ok') throw new Error(`server not healthy: ${JSON.stringify(health)}`);
+const started = Date.now();
+const players = Array.from({ length: PLAYERS }, (_, i) => new Player(i));
+const day1 = [];
+const day2 = [];
+await Promise.all(
+  players.map(async (p, i) => {
+    await sleep(i * 700); // staggered, like real arrivals
+    await playDay(p, { firstDay: true });
+    day1[i] = p.meter;
+    p.meter = newMeter();
+    await playDay(p, { firstDay: false });
+    day2[i] = p.meter;
+  }),
+);
+const units = await unitCosts(players[0]);
+const result = {
+  measuredAt: new Date().toISOString(),
+  base,
+  migration: health.migration,
+  workload: {
+    players: PLAYERS,
+    visitsPerDay: VISITS,
+    emotesPerDay: EMOTES_PER_DAY,
+    reconnectsPerVisit: RECONNECTS_PER_VISIT,
+    mistakenClaimsPerDay: 1,
+    gearChangesPerDay: 1,
+    headroom: HEADROOM,
+  },
+  runSeconds: Math.round((Date.now() - started) / 1000),
+  newPlayerDay: summarize(day1),
+  returningPlayerDay: summarize(day2),
+  units,
+};
+result.projection = {
+  newPlayerDay: project(result.newPlayerDay),
+  returningPlayerDay: project(result.returningPlayerDay),
+};
+const outDir = resolve(import.meta.dirname, '..', 'artifacts');
+mkdirSync(outDir, { recursive: true });
+writeFileSync(resolve(outDir, 'budget.json'), JSON.stringify(result, null, 2));
+console.log(JSON.stringify(result.projection, null, 2));
+console.log(`run ${result.runSeconds} s; full numbers in artifacts/budget.json`);
+
+if (values.write) {
+  const target = resolve(import.meta.dirname, '..', values.write);
+  mkdirSync(dirname(target), { recursive: true });
+  const prettier = await import('prettier');
+  const options = (await prettier.resolveConfig(target)) ?? {};
+  writeFileSync(target, await prettier.format(renderDoc(result), { ...options, filepath: target }));
+  console.log(`wrote ${values.write}`);
+}
+
+// ---------------------------------------------------------------- docs/budget.md
+
+function fmt(n) {
+  if (n === Infinity) return 'no limit reached';
+  return Number.isInteger(n)
+    ? n.toLocaleString('en-US')
+    : n.toLocaleString('en-US', { maximumFractionDigits: 2 });
+}
+
+function table(headers, rows) {
+  const line = (cells) => `| ${cells.join(' | ')} |`;
+  return [line(headers), line(headers.map(() => '---')), ...rows.map(line)].join('\n');
+}
+
+function renderDoc(r) {
+  const n = r.returningPlayerDay;
+  const f = r.newPlayerDay;
+  const unitRows = (s) => [
+    ['Worker requests (API + WebSocket upgrades)', fmt(s.workerRequests.max)],
+    ['D1 rows read', fmt(s.d1RowsRead.max)],
+    ['D1 rows written', fmt(s.d1RowsWritten.max)],
+    ['Durable Object fetches (upgrades routed by the lobby)', fmt(s.doFetches.max)],
+    ['Incoming WebSocket messages (emotes + closes)', fmt(s.wsIncoming.max)],
+    ['Outgoing WebSocket messages received (free)', fmt(s.wsOutgoingReceived.max)],
+    ['Durable Object SQL rows read (upper bound)', fmt(s.doSqlRowsRead.max)],
+    ['Durable Object SQL rows written', fmt(s.doSqlRowsWritten.max)],
+    ['Durable Object events (wake-ups, for the duration model)', fmt(s.doEvents.max)],
+  ];
+  const proj = (rows) =>
+    table(
+      [
+        'Free limit (per day)',
+        'Per player-day',
+        'Limit',
+        `Players/day at ${r.workload.headroom * 100}% headroom`,
+      ],
+      rows.map((x) => [x.name, fmt(x.perPlayer), fmt(x.limit), fmt(x.players)]),
+    );
+  const bottleneck = (rows, filter) =>
+    rows.filter(filter).reduce((a, b) => (b.players < a.players ? b : a));
+  const ret = r.projection.returningPlayerDay;
+  const lower = bottleneck(ret, (x) => !x.name.includes('duration') && !x.name.includes('1:1'));
+  const strict = bottleneck(ret, (x) => !x.name.includes('duration'));
+  const duration = ret.find((x) => x.name.includes('duration'));
+  const w = r.workload;
+  const calls = Object.entries(n.apiCalls)
+    .sort()
+    .map(([k, v]) => `\`${k}\` ×${v}`)
+    .join(', ');
+  const callsNew = Object.entries(f.apiCalls)
+    .sort()
+    .map(([k, v]) => `\`${k}\` ×${v}`)
+    .join(', ');
+  return `# PortMMO budget on Workers Free
+
+Generated by \`node scripts/budget.mjs --write docs/budget.md\` against the local dev server
+(\`npm run launch\`) on ${r.measuredAt.slice(0, 10)}, migration \`${r.migration}\`. Rerun it after any
+change to the API, the client's connection logic or the content; the run takes about
+${Math.ceil(r.runSeconds / 60)} min.
+
+**Labels.** *Measured (local)*: counted on the local dev server (workerd, local D1 and Durable
+Objects). Counts of requests, rows and messages do not depend on the machine. *Model*: derived from
+the documented billing rules, not measured. *Unverified until deploy*: production CPU time and
+Durable Object duration; check the Cloudflare dashboard (Workers & Pages → Metrics, Durable
+Objects → Metrics) after the first day online.
+
+**This is a workload scenario, not a guarantee.** Capacity depends on how real players behave. The
+numbers below assume the workload described here and keep ${w.headroom * 100}% of every limit as
+headroom.
+
+## Workload: a typical daily player (measured, local)
+
+- ${w.visitsPerDay} visits a day, spread over 24 h of game time (test clock), ${w.emotesPerDay} emotes a
+  day (${Math.round(w.emotesPerDay / w.visitsPerDay)} per visit, one every 3.1 s).
+- Every visit: Play (\`POST /api/guest\`), channel connection, claim, emotes, leave.
+- ${w.reconnectsPerVisit} reconnect per visit (a network blip: close + new upgrade), ${w.mistakenClaimsPerDay}
+  mistaken second claim per day (refused with 429), ${w.gearChangesPerDay} gear change per day.
+- The first day also creates the character and moves it from town to the meadow.
+- ${w.players} players played at the same time in the same channel, so the counts include presence
+  and emote broadcasts to others (outgoing messages, which are free).
+- Static files (HTML, JS, CSS) are served by Workers static assets and never invoke the Worker
+  (\`run_worker_first\` only for \`/api/*\`): "Requests to static assets are free and unlimited."
+
+## Per player-day (measured, local; worst of ${w.players} players)
+
+Returning player: ${calls}.
+
+New player (first day): ${callsNew}.
+
+${table(
+  ['Unit', 'Returning player', 'New player (first day)'],
+  unitRows(n).map((row, i) => [...row, unitRows(f)[i][1]]),
+)}
+
+## Projected daily players per Free limit
+
+Returning players (the steady state):
+
+${proj(ret)}
+
+New players only (every player on their first day; the worst case for D1 writes):
+
+${proj(r.projection.newPlayerDay)}
+
+### Bottleneck
+
+- With the documented 20:1 message ratio, the first request limit reached is **${lower.name}**: about
+  **${fmt(lower.players)} returning players a day** (model on measured counts).
+- If every incoming message counted as a full request (1:1), the bottleneck is **${strict.name}**:
+  about **${fmt(strict.players)} players a day**.
+- **Durable Object duration is the open risk.** The upper model below allows about
+  **${fmt(duration.players)} players a day**; the documented rule suggests far more. Which one holds
+  is unverified until deploy.
+
+## Durable Object duration (model, unverified until deploy)
+
+Documented rules: "Duration is billed in wall-clock time as long as the Object is active and not
+eligible for hibernation", "Durable Objects that are idle and eligible for hibernation are not
+billed for duration", hibernation happens "after 10 seconds of inactivity", and duration is charged
+for "the 128 MB of memory your Durable Object is allocated". Free: 13,000 GB-s a day.
+
+- **Upper model:** every event (upgrade, emote, close) wakes the channel object and keeps it billed
+  for 10 s, and no two events share a wake-up: ${fmt(n.doEvents.max)} events × 10 s × 0.128 GB =
+  ${fmt(duration.perPlayer)} GB-s per player-day → ${fmt(duration.players)} players a day.
+- **Documented reading:** an object is billed only while it handles an event, because it is
+  "eligible for hibernation" right after. Local emote round trip (client → channel → client, which
+  includes the handler): median ${fmt(Math.round(n.localWallMs.emoteEcho.median * 10) / 10)} ms, p95
+  ${fmt(Math.round(n.localWallMs.emoteEcho.p95 * 10) / 10)} ms. Even at 50 ms per event:
+  ${fmt(n.doEvents.max)} × 0.05 s × 0.128 GB = ${fmt(Math.round(n.doEvents.max * 0.05 * 0.128 * 100) / 100)} GB-s per player-day,
+  so duration would not be the bottleneck.
+- **Busy channel ceiling:** a channel that is never idle for 10 s is billed all day: 86,400 s ×
+  0.128 GB = 11,059 GB-s, close to the whole free allowance. A few busy channels can use the
+  duration budget whatever the player count. Events in a shared channel overlap, so the upper
+  model counts each wake-up once per player and overstates a busy channel's per-player cost.
+- The channel object has no timers or alarms (\`test/unit/channel-source.test.ts\`), uses the
+  Hibernation API, and sends no keep-alive messages, so an idle channel can hibernate.
+
+## Failure paths and reconnects (measured, local; one each)
+
+${table(
+  ['Event', 'Worker requests', 'D1 read', 'D1 written', 'DO fetches', 'Incoming messages'],
+  r.units.map((u) => [
+    u.label,
+    u.workerRequests,
+    u.d1RowsRead,
+    u.d1RowsWritten,
+    u.doFetches,
+    u.wsIncoming,
+  ]),
+)}
+
+Not measured by the bot (from code and tests):
+
+- **Full channel:** the lobby tries channels in order, so each full channel tried costs one more
+  Durable Object request (\`src/worker/lobby.ts\`; \`test/worker/channel.test.ts\` "third client
+  lands in channel 2").
+- **Leaving within 3 s of an emote:** the channel writes the rate-limit row so a reconnect cannot
+  skip it: ${CHANNEL_SQL.recentLeave.read} SQL rows read and ${CHANNEL_SQL.recentLeave.written} written the
+  first time in a channel, 1 and 3 after (\`test/worker/channel-cost.test.ts\`).
+- **Refused guest creation (429):** one Worker request and one quota statement that writes
+  nothing when the bucket is full. The IP bucket is checked first, so attempts refused per IP
+  never use the shared day quota (\`test/worker/session.test.ts\` "refused attempts from one IP use
+  none of the day quota and write nothing").
+
+## Storage (estimate)
+
+- D1 on Free: 500 MB per database, 5 GB per account. A character row holds about 150 bytes of
+  data (32-character id, name, look, numbers, a small inventory JSON); with SQLite overhead assume
+  under 1 KB, so 500 MB holds well over 500,000 characters (estimate, not measured).
+- \`guest_quota\` keeps one row per day bucket and one per IP hash (HMAC, 16 characters). It is
+  not pruned, so it grows with the number of distinct IP addresses that create characters.
+- Durable Object SQL: only recent-emote rows (pruned after 3 s on each write).
+
+## CPU (unverified until deploy)
+
+Workers Free allows 10 ms of CPU time per request. Local wall time per API request (includes
+local D1 and the network stack, not CPU): median ${fmt(Math.round(n.localWallMs.api.median * 10) / 10)} ms,
+p95 ${fmt(Math.round(n.localWallMs.api.p95 * 10) / 10)} ms, max ${fmt(Math.round(n.localWallMs.api.max * 10) / 10)} ms. The progress formula,
+the heaviest computation, takes under 4 µs per claim even for 12 h
+(\`test/unit/progress-bench.test.ts\`). Production CPU time is unverified until deploy.
+
+## Risks
+
+- Anyone can spend the daily Worker request allowance by sending requests; nothing in front of
+  the Worker limits requests per IP. A Cloudflare rate-limiting rule would help (account change,
+  not done). Guest creation is capped per IP per hour and per day (\`GUEST_LIMIT_PER_IP_HOUR\`,
+  \`GUEST_LIMIT_PER_DAY\`), so new characters cannot fill the D1 write allowance.
+- When a limit is reached, Workers answers 429 for \`/api/*\` and the D1 queries fail until 00:00
+  UTC; the game shows "server busy" and keeps every character.
+
+## Sources (read 2026-12-06)
+
+- Workers pricing and limits: https://developers.cloudflare.com/workers/platform/pricing/ ,
+  https://developers.cloudflare.com/workers/platform/limits/
+- Static assets billing: https://developers.cloudflare.com/workers/static-assets/billing-and-limitations/
+- Durable Objects pricing: https://developers.cloudflare.com/durable-objects/platform/pricing/
+- Durable Object lifecycle (10 s): https://developers.cloudflare.com/durable-objects/concepts/durable-object-lifecycle/
+- WebSocket Hibernation: https://developers.cloudflare.com/durable-objects/best-practices/websockets/
+- D1 pricing and limits: https://developers.cloudflare.com/d1/platform/pricing/ ,
+  https://developers.cloudflare.com/d1/platform/limits/
+`;
+}

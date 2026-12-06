@@ -58,15 +58,6 @@ export class Db {
     return result.meta.changes ?? 0;
   }
 
-  /** Runs statements in one transaction; returns each statement's rows. */
-  async batch<T>(statements: { sql: string; args: unknown[] }[]): Promise<T[][]> {
-    const results = await this.d1.batch<T>(
-      statements.map(({ sql, args }) => this.d1.prepare(sql).bind(...args)),
-    );
-    for (const result of results) this.track(result.meta);
-    return results.map((result) => result.results);
-  }
-
   character(id: string): Promise<CharacterRow | null> {
     return this.first<CharacterRow>('SELECT * FROM characters WHERE id = ?', id);
   }

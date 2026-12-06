@@ -2,8 +2,9 @@
 // key rotation, expiry, Origin checks, and limited guest creation.
 import { env } from 'cloudflare:workers';
 import { describe, expect, it } from 'vitest';
+import { handle } from '../../src/worker/app';
 import { sessionKeys, signSession } from '../../src/worker/session';
-import { cookieOf, newGuest, prod, TestClock } from './helpers';
+import { cookieOf, newGuest, prod, request, TestClock } from './helpers';
 
 const OLD_KEY = 'k1:test-older-key-0123456789abcdef01234';
 const RETIRED_KEY = 'k0:test-retired-key-0123456789abcdef0123';
@@ -14,6 +15,13 @@ async function cookieSignedWith(keyList: string, guestId: string, issuedAt: numb
 }
 
 const nowS = () => Math.floor(Date.now() / 1000);
+
+const dayCount = async () =>
+  (
+    await env.DB.prepare("SELECT count FROM guest_quota WHERE bucket = 'day'").first<{
+      count: number;
+    }>()
+  )?.count ?? 0;
 
 describe('guest sessions', () => {
   it('Play creates a character with a generated name and a __Host- cookie', async () => {
@@ -160,6 +168,38 @@ describe('guest creation limits', () => {
     const refused = await call(3);
     expect(refused.status).toBe(429);
     expect(await refused.json()).toMatchObject({ error: 'too_many_guests', scope: 'day' });
+  });
+
+  it('refused attempts from one IP use none of the day quota and write nothing', async () => {
+    const ip = { headers: { 'CF-Connecting-IP': '203.0.113.50' } };
+    for (let i = 0; i < 5; i++)
+      expect((await prod('/api/guest', { body: {}, ...ip })).status).toBe(201);
+    const before = await dayCount();
+    for (let i = 0; i < 20; i++) {
+      const refused = await handle(request('/api/guest', { body: {}, ...ip }), env, {
+        now: Date.now,
+        reportUsage: true,
+      });
+      expect(refused.status).toBe(429);
+      expect(JSON.parse(refused.headers.get('x-portmmo-usage')!)).toMatchObject({
+        d1RowsWritten: 0,
+      });
+    }
+    expect(await dayCount()).toBe(before);
+  });
+
+  it('a limit of 0 closes creation without touching the database', async () => {
+    const clock = new TestClock();
+    for (const overrides of [{ GUEST_LIMIT_PER_DAY: '0' }, { GUEST_LIMIT_PER_IP_HOUR: '0' }]) {
+      const before = await dayCount();
+      const response = await clock.fetch(
+        '/api/guest',
+        { body: {}, headers: { 'CF-Connecting-IP': '203.0.113.60' } },
+        overrides,
+      );
+      expect(response.status, JSON.stringify(overrides)).toBe(429);
+      expect(await dayCount()).toBe(before);
+    }
   });
 
   it('answers 503 instead of crashing when the database fails', async () => {
