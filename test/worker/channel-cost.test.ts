@@ -1,10 +1,12 @@
 // Budget input (brief item 9, A2): Durable Object SQL rows read and written by the only statements
-// the channel runs, measured in workerd from each cursor. The budget bot multiplies these by the
-// joins and the "left within 3 s of an emote" disconnects it counts.
+// the channel runs, measured in workerd from each cursor, and the D1 rows of recording a channel
+// change. The budget bot multiplies these by the joins, drops, channel changes and "left within 3 s
+// of an emote" disconnects it counts.
 import { runInDurableObject } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { describe, expect, it } from 'vitest';
 import { RECENT_EMOTE_SQL } from '../../src/worker/channel';
+import { Db } from '../../src/worker/db';
 
 describe('channel SQL cost per operation (local workerd)', () => {
   it('join reads at most 1 row; a disconnect within the cooldown writes a few rows', async () => {
@@ -36,5 +38,19 @@ describe('channel SQL cost per operation (local workerd)', () => {
     expect(cost.joinWithRow.read).toBeLessThanOrEqual(1);
     expect(cost.joinWithout.read).toBeLessThanOrEqual(1);
     expect(cost.laterLeave.written).toBeLessThanOrEqual(4);
+  });
+
+  it('recording a channel change (lobby, after a join into another channel) costs one D1 row write', async () => {
+    const id = 'd'.repeat(32);
+    await env.DB.prepare(
+      `INSERT INTO characters (id, name, look, seed, window_start, last_claim_at, created_at)
+       VALUES (?, 'Cost', '0,0,0', 1, 0, 0, 0)`,
+    )
+      .bind(id)
+      .run();
+    const db = new Db(env.DB);
+    await db.setChannel(id, 'meadow:1');
+    console.log(`set-channel-cost ${JSON.stringify(db.usage)}`);
+    expect(db.usage).toEqual({ d1RowsRead: 1, d1RowsWritten: 1, doRequests: 0 });
   });
 });

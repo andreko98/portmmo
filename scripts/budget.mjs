@@ -54,6 +54,9 @@ const DO_MEMORY_GB = 0.128; // "128 MB of memory your Durable Object is allocate
 const HIBERNATE_AFTER_S = 10; // "after 10 seconds of inactivity"
 // Per-operation SQL cost of the channel object, from test/worker/channel-cost.test.ts output.
 const CHANNEL_SQL = { joinRead: 1, recentLeave: { read: 2, written: 5 } };
+// D1 rows of recording the channel after a join into another channel (test/worker/channel-cost.test.ts).
+// The lobby writes it after the welcome is sent, so the welcome's usage cannot include it.
+const SET_CHANNEL_D1 = { read: 1, written: 1 };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -81,6 +84,7 @@ class Player {
     this.meter = newMeter();
     this.name = '';
     this.socket = null;
+    this.channel = null;
   }
 
   async api(method, path, body, { count = true } = {}) {
@@ -107,6 +111,9 @@ class Player {
       m.d1RowsRead += usage.d1RowsRead;
       m.d1RowsWritten += usage.d1RowsWritten;
       m.doFetches += usage.doRequests;
+      // A zone change calls the old channel (drop): one wake-up that reads the recent-emote row.
+      m.doEvents += usage.doRequests;
+      m.doSqlRowsRead += CHANNEL_SQL.joinRead * usage.doRequests;
       m.apiMs.push(ms);
     }
     return { status: response.status, body: data };
@@ -125,6 +132,8 @@ class Player {
       headers: { Origin: base, Cookie: this.cookie },
     });
     const state = { socket, lastEmoteAt: 0, waiting: null };
+    // Set at once: after a zone change the server closes the socket (4002) before close() runs.
+    state.closed = new Promise((r) => (socket.onclose = r));
     this.socket = state;
     return new Promise((resolveOpen, reject) => {
       socket.onerror = () => reject(new Error('socket error'));
@@ -135,8 +144,15 @@ class Player {
           m.d1RowsWritten += message.usage.d1RowsWritten;
           m.doFetches += message.usage.doRequests;
           m.doEvents += message.usage.doRequests;
-          // Upper bound: every join reads the recent-emote row (0 when the table does not exist).
-          m.doSqlRowsRead += CHANNEL_SQL.joinRead;
+          // Upper bound: every channel call of the join (probe or drop of the previous channel)
+          // reads the recent-emote row (0 when the table does not exist).
+          m.doSqlRowsRead += CHANNEL_SQL.joinRead * message.usage.doRequests;
+          const channel = `${message.zone}:${message.ch}`;
+          if (channel !== this.channel) {
+            m.d1RowsRead += SET_CHANNEL_D1.read;
+            m.d1RowsWritten += SET_CHANNEL_D1.written;
+            this.channel = channel;
+          }
           state.you = message.you;
           resolveOpen(message);
           return;
@@ -172,11 +188,10 @@ class Player {
       m.doSqlRowsRead += CHANNEL_SQL.recentLeave.read;
       m.doSqlRowsWritten += CHANNEL_SQL.recentLeave.written;
     }
-    const closed = new Promise((r) => (state.socket.onclose = r));
-    state.socket.close(1000, 'bye');
+    state.socket.close(1000, 'bye'); // no-op when the server already closed it
     m.wsIncoming += 1; // the close frame wakes the object; counted as an incoming message
     m.doEvents += 1;
-    await closed;
+    await state.closed;
     this.socket = null;
   }
 }
@@ -437,7 +452,7 @@ function renderDoc(r) {
     ['Worker requests (API + WebSocket upgrades)', fmt(s.workerRequests.max)],
     ['D1 rows read', fmt(s.d1RowsRead.max)],
     ['D1 rows written', fmt(s.d1RowsWritten.max)],
-    ['Durable Object fetches (upgrades routed by the lobby)', fmt(s.doFetches.max)],
+    ['Durable Object requests (lobby upgrades, drops from the old channel)', fmt(s.doFetches.max)],
     ['Incoming WebSocket messages (emotes + closes)', fmt(s.wsIncoming.max)],
     ['Outgoing WebSocket messages received (free)', fmt(s.wsOutgoingReceived.max)],
     ['Durable Object SQL rows read (upper bound)', fmt(s.doSqlRowsRead.max)],
@@ -511,6 +526,11 @@ ${table(
   unitRows(n).map((row, i) => [...row, unitRows(f)[i][1]]),
 )}
 
+A join into another channel than the player's last one (the first connection, a zone change) also
+records the new channel in D1 after the welcome is sent, so the server cannot report it; the bot adds
+its measured cost (${SET_CHANNEL_D1.read} row read, ${SET_CHANNEL_D1.written} written;
+\`test/worker/channel-cost.test.ts\`) for each channel change it sees.
+
 ## Projected daily players per Free limit
 
 Returning players (the steady state):
@@ -538,7 +558,7 @@ eligible for hibernation", "Durable Objects that are idle and eligible for hiber
 billed for duration", hibernation happens "after 10 seconds of inactivity", and duration is charged
 for "the 128 MB of memory your Durable Object is allocated". Free: 13,000 GB-s a day.
 
-- **Upper model:** every event (upgrade, emote, close) wakes the channel object and keeps it billed
+- **Upper model:** every event (upgrade, drop, emote, close) wakes the channel object and keeps it billed
   for 10 s, and no two events share a wake-up: ${fmt(n.doEvents.max)} events × 10 s × 0.128 GB =
   ${fmt(duration.perPlayer)} GB-s per player-day → ${fmt(duration.players)} players a day.
 - **Documented reading:** an object is billed only while it handles an event, because it is
@@ -572,7 +592,9 @@ Not measured by the bot (from code and tests):
 
 - **Full channel:** the lobby tries channels in order, so each full channel tried costs one more
   Durable Object request (\`src/worker/lobby.ts\`; \`test/worker/channel.test.ts\` "third client
-  lands in channel 2").
+  lands in channel 2"). A player whose last channel is not the first one tried costs one more
+  request on each join (the lobby drops it from that channel to carry its emote limit), and one D1
+  row written when it lands in another channel.
 - **Leaving within 3 s of an emote:** the channel writes the rate-limit row so a reconnect cannot
   skip it: ${CHANNEL_SQL.recentLeave.read} SQL rows read and ${CHANNEL_SQL.recentLeave.written} written the
   first time in a channel, 1 and 3 after (\`test/worker/channel-cost.test.ts\`).
