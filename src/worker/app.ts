@@ -1,4 +1,4 @@
-import { ITEMS, SHOP, ZONES } from '../shared/content';
+import { ITEMS, SELL, SHOP, ZONES } from '../shared/content';
 import { MAX_STACK } from '../shared/progress';
 import { EMOTE_COOLDOWN_MS } from './channel';
 import { Db, type CharacterRow } from './db';
@@ -102,6 +102,8 @@ async function route(request: Request, env: Env, deps: Deps, db: Db): Promise<Re
       return withCharacter(c, (row) => equip(c, row));
     case 'POST /api/buy':
       return withCharacter(c, (row) => buy(c, row));
+    case 'POST /api/sell':
+      return withCharacter(c, (row) => sell(c, row));
     case 'GET /api/ws':
       return withCharacter(c, (row) => joinChannel(request, env, row, db, deps.reportUsage));
   }
@@ -254,6 +256,13 @@ async function changeZone(c: Context, row: CharacterRow): Promise<Response> {
   if (settled.row.level < minLevel) return fail(403, 'level_too_low', { minLevel });
   const next = changeBudget({ ...settled.row, zone }, now);
   if (next instanceof Response) return next;
+  // Leaving a hunting zone before the claim interval loses the progress since the last claim: only
+  // with an explicit confirmation (the client's dialog). Town has no monsters, so nothing to lose.
+  const wait = cooldownLeft(row, now);
+  if (wait > 0 && (ZONES[row.zone]?.monsters.length ?? 0) > 0 && input?.['forfeit'] !== true) {
+    const state = publicState(row, now);
+    return json({ error: 'would_forfeit', retryAfterMs: wait, lost: state.pending, state }, 409);
+  }
   // The channel record is cleared in the same write, so the next join does not drop it again.
   if (!(await c.db.saveCharacter(next, true))) return fail(409, 'conflict');
   await leaveOldChannel(c, row);
@@ -280,8 +289,12 @@ async function leaveOldChannel(c: Context, row: CharacterRow): Promise<void> {
   if (askAgain) await c.db.restoreChannel(row.id, row.channel);
 }
 
-/** Buys one item from the fixed shop list. Price and count come from the server, never the body. */
+/**
+ * Buys one item from the fixed shop list, in town only. Price and count come from the server, never
+ * the body.
+ */
 async function buy(c: Context, row: CharacterRow): Promise<Response> {
+  if (row.zone !== 'town') return fail(403, 'not_in_town');
   const input = await body(c.request);
   const item = input?.['item'];
   if (typeof item !== 'string' || !Object.hasOwn(SHOP, item)) return fail(400, 'bad_item');
@@ -299,6 +312,35 @@ async function buy(c: Context, row: CharacterRow): Promise<Response> {
   // Conditional on rev: two purchases racing for the same gold cannot both be saved.
   if (!(await c.db.saveCharacter(next))) return fail(409, 'conflict');
   return json({ claim: null, state: publicState(next, c.deps.now(row.id)) });
+}
+
+/**
+ * Sells one item to the town shop, in town only, for its price in content.ts (SELL); a price or
+ * count in the body is ignored. An equipped item stays counted in the bag (the weapon and armor
+ * columns point at one of its copies), so a copy can be sold only while another one is left.
+ */
+async function sell(c: Context, row: CharacterRow): Promise<Response> {
+  if (row.zone !== 'town') return fail(403, 'not_in_town');
+  const input = await body(c.request);
+  const item = input?.['item'];
+  if (typeof item !== 'string' || !Object.hasOwn(SELL, item)) return fail(400, 'bad_item');
+  const inventory = inventoryOf(row);
+  const owned = inventory[item] ?? 0;
+  if (owned < 1) return fail(403, 'not_owned');
+  const inUse = (row.weapon === item ? 1 : 0) + (row.armor === item ? 1 : 0);
+  if (owned <= inUse) return fail(409, 'item_in_use');
+  if (owned === 1) delete inventory[item];
+  else inventory[item] = owned - 1;
+  const price = SELL[item]!;
+  const now = c.deps.now(row.id);
+  const next = changeBudget(
+    { ...row, gold: row.gold + price, inventory: JSON.stringify(inventory) },
+    now,
+  );
+  if (next instanceof Response) return next;
+  // Conditional on rev: parallel sales of one copy, or a sale racing an equip, cannot both be saved.
+  if (!(await c.db.saveCharacter(next))) return fail(409, 'conflict');
+  return json({ claim: null, sold: { item, gold: price }, state: publicState(next, now) });
 }
 
 async function equip(c: Context, row: CharacterRow): Promise<Response> {

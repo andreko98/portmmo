@@ -54,6 +54,20 @@ export const SHOP: Record<string, number> = {
   riveted_jerkin: 600,
 };
 
+/**
+ * What the town shop pays for one item. Shop items sell for half their price; drops cannot be
+ * bought, so they have their own prices (rare, and stronger than the shop item of their slot).
+ */
+export const SELL: Record<string, number> = {
+  hopper_fang: 25,
+  mole_claw: 300,
+  ashweave_coat: 450,
+  oak_club: 20,
+  quilted_vest: 30,
+  copper_hatchet: 200,
+  riveted_jerkin: 300,
+};
+
 export const ZONES: Record<string, Zone> = {
   town: { id: 'town', minLevel: 1, maxLevel: 99, monsters: [] },
   meadow: {

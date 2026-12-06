@@ -40,6 +40,22 @@ export interface ActionResponse {
   state: GameState;
 }
 
+/** POST /api/sell: one item sold for the server's price. */
+export interface SellResponse extends ActionResponse {
+  sold: { item: string; gold: number };
+}
+
+/**
+ * POST /api/zone refused with 409: leaving a hunting zone before the claim interval needs
+ * `forfeit: true`. `lost` is what the move would give up (the progress since the last claim).
+ */
+export interface WouldForfeit {
+  error: 'would_forfeit';
+  retryAfterMs: number;
+  lost: GameState['pending'];
+  state: GameState;
+}
+
 /** What a channel shows of each player. */
 export interface PublicPlayer {
   pid: string;

@@ -200,8 +200,9 @@ describe('zone change', () => {
     for (let i = 0; i < 40 && !condition(); i++) await sleep(50);
     return condition();
   };
+  // These moves leave a hunting zone right after entering it: confirmed (P4 would_forfeit rule).
   const moveTo = (p: Player, zone: string) =>
-    prod('/api/zone', { cookie: p.cookie, body: { zone } });
+    prod('/api/zone', { cookie: p.cookie, body: { zone, forfeit: true } });
 
   it('the old channel drops the player at once: others see it leave, later joins see no ghost', async () => {
     const a = await join('meadow');
@@ -234,7 +235,7 @@ describe('zone change', () => {
 describe('zone change cost', () => {
   type Usage = { d1RowsRead: number; d1RowsWritten: number; doRequests: number };
   const zoneChange = async (clock: TestClock, cookie: string, zone: string) => {
-    const response = await clock.fetch('/api/zone', { cookie, body: { zone } });
+    const response = await clock.fetch('/api/zone', { cookie, body: { zone, forfeit: true } });
     expect(response.status).toBe(200);
     return JSON.parse(response.headers.get('x-portmmo-usage')!) as Usage;
   };
@@ -333,7 +334,7 @@ describe('emote limit per player across channels', () => {
     return p.client.next((m) => m.t === 'error' || m.t === 'emote');
   };
   const moveTo = (p: Player, zone: string) =>
-    prod('/api/zone', { cookie: p.cookie, body: { zone } });
+    prod('/api/zone', { cookie: p.cookie, body: { zone, forfeit: true } });
 
   it('holds across a zone change', async () => {
     const a = await join('meadow');
@@ -392,9 +393,10 @@ describe('old channel failing during a zone change', () => {
     expect(b.welcome.ch).toBe(a.welcome.ch);
     const restore = await breakDrop('meadow', a.welcome.ch);
     try {
-      expect((await prod('/api/zone', { cookie: a.cookie, body: { zone: 'town' } })).status).toBe(
-        200,
-      );
+      expect(
+        (await prod('/api/zone', { cookie: a.cookie, body: { zone: 'town', forfeit: true } }))
+          .status,
+      ).toBe(200);
       const moved = await connect(a.cookie, a.name);
       expect(moved.welcome).toMatchObject({ zone: 'town' });
       // The old channel could not report the last emote time, so the limit assumes one just now.
@@ -450,9 +452,9 @@ describe('message flood', () => {
     for (let i = 0; i < 50; i++) a.client.send({ t: 'emote', id: 'wave' });
     expect(await until(() => a.client.closeCode === 4003)).toBe(true);
     await expect(connect(a.cookie, a.name)).rejects.toThrow(/ws: 429 .*"error":"blocked"/);
-    expect((await prod('/api/zone', { cookie: a.cookie, body: { zone: 'town' } })).status).toBe(
-      200,
-    );
+    expect(
+      (await prod('/api/zone', { cookie: a.cookie, body: { zone: 'town', forfeit: true } })).status,
+    ).toBe(200);
     const clock = new TestClock();
     const refused = await clock.fetch('/api/ws', {
       cookie: a.cookie,

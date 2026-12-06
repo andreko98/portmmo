@@ -2,7 +2,7 @@
 // client has a Portuguese and an English name for every item, zone and emote.
 import { describe, expect, it } from 'vitest';
 import { STRINGS } from '../../src/client/i18n';
-import { EMOTES, ITEMS, SHOP, ZONE_IDS, ZONES } from '../../src/shared/content';
+import { EMOTES, ITEMS, SELL, SHOP, ZONE_IDS, ZONES } from '../../src/shared/content';
 
 describe('content', () => {
   it('monster weights of each hunting zone add up to 1', () => {
@@ -30,6 +30,14 @@ describe('content', () => {
     }
   });
 
+  it('every item has a sale price; every shop item sells for less than it costs', () => {
+    expect(Object.keys(SELL).sort()).toEqual(Object.keys(ITEMS).sort());
+    for (const [item, price] of Object.entries(SELL)) {
+      expect(Number.isInteger(price) && price > 0, item).toBe(true);
+    }
+    for (const [item, price] of Object.entries(SHOP)) expect(SELL[item]!, item).toBeLessThan(price);
+  });
+
   it('shop items and drops are separate: drops cannot be bought', () => {
     const drops = Object.values(ZONES).flatMap((z) => z.monsters.flatMap((m) => m.drops));
     for (const d of drops) expect(Object.hasOwn(SHOP, d.item), d.item).toBe(false);
@@ -49,6 +57,10 @@ describe('content', () => {
         'not_enough_gold',
         'bad_item',
         'too_many_actions',
+        'not_in_town',
+        'not_owned',
+        'item_in_use',
+        'would_forfeit',
       ]) {
         expect(s.errors[code], `${s.htmlLang} ${code}`).toBeTruthy();
       }

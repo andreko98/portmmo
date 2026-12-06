@@ -25,10 +25,10 @@ const row = async () =>
   (await env.DB.prepare('SELECT * FROM characters WHERE id = ?')
     .bind(cookie.split('.')[2])
     .first<CharacterRow>())!;
-/** Ten accepted zone changes: the whole budget. Ends in town. */
+/** Ten accepted zone changes: the whole budget. Ends in town. Leaving the meadow at once is confirmed. */
 const spendBudget = async () => {
   for (let i = 0; i < 10; i++) {
-    const r = await post('/api/zone', { zone: i % 2 ? 'town' : 'meadow' });
+    const r = await post('/api/zone', { zone: i % 2 ? 'town' : 'meadow', forfeit: true });
     expect(r.status, `change ${i + 1}`).toBe(200);
     expect(r.written, `change ${i + 1}`).toBe(1);
   }
@@ -65,7 +65,7 @@ describe('change budget (zone, equip, buy)', () => {
 
     clock.advance(60_000);
     expect((await post('/api/zone', { zone: 'meadow' })).status).toBe(200);
-    expect((await post('/api/zone', { zone: 'town' })).status).toBe(429);
+    expect((await post('/api/zone', { zone: 'town', forfeit: true })).status).toBe(429);
   });
 
   it('refused or no-op requests use none of it; claims keep only their own cooldown', async () => {
