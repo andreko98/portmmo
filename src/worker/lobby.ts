@@ -37,8 +37,15 @@ export async function joinChannel(
     weapon: row.weapon,
     armor: row.armor,
   };
+  let lastEmoteAt: number | null = null;
   for (let n = 1; n <= MAX_CHANNELS; n++) {
     const name = `${row.zone}:${n}`;
+    if (row.channel && name !== row.channel && lastEmoteAt === null) {
+      // Joining another channel than the last one: leave that one first and bring the last emote
+      // time along, so the 3 s limit holds per player and not per channel.
+      usage.doRequests += 1;
+      lastEmoteAt = await env.CHANNEL.get(env.CHANNEL.idFromName(row.channel)).drop(row.id);
+    }
     const stub = env.CHANNEL.get(env.CHANNEL.idFromName(name));
     usage.doRequests += 1;
     // Fresh headers: nothing the client sent reaches the channel except through these fields.
@@ -46,6 +53,7 @@ export async function joinChannel(
       Upgrade: 'websocket',
       'x-portmmo-player': JSON.stringify(player),
       'x-portmmo-channel': JSON.stringify({ zone: row.zone, n }),
+      'x-portmmo-emote-at': String(lastEmoteAt ?? 0),
     });
     if (reportUsage) headers.set('x-portmmo-usage', JSON.stringify(usage));
     const response = await stub.fetch('https://channel.internal/join', { headers });

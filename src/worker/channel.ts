@@ -81,7 +81,9 @@ export class ZoneChannel extends DurableObject<Env> {
     if (members.length - previous.length >= channelCap(this.env)) {
       return new Response(null, { status: 409 });
     }
-    let lastEmoteAt = this.storedEmoteAt(player.guestId);
+    // The player's last emote in its previous channel (set by the lobby), or in this one.
+    const carried = Number(request.headers.get('x-portmmo-emote-at'));
+    let lastEmoteAt = Math.max(this.storedEmoteAt(player.guestId), carried > 0 ? carried : 0);
     for (const { ws, a } of previous) {
       lastEmoteAt = Math.max(lastEmoteAt, a.lastEmoteAt);
       ws.close(4001, 'replaced');
@@ -150,16 +152,20 @@ export class ZoneChannel extends DurableObject<Env> {
   }
 
   /**
-   * Removes a character that moved to another zone: closes its sockets (4002) and tells the others
-   * at once. Sockets and attachments survive hibernation and eviction, so this works after both.
+   * Removes a character that moved to another channel: closes its sockets (4002) and tells the others
+   * at once. Returns its last emote time here, so the next channel keeps the rate limit. Sockets,
+   * attachments and storage survive hibernation and eviction, so this works after both.
    */
-  drop(guestId: string): void {
+  drop(guestId: string): number {
+    let lastEmoteAt = this.storedEmoteAt(guestId);
     for (const { ws, a } of this.members()) {
       if (a.player.guestId !== guestId) continue;
+      lastEmoteAt = Math.max(lastEmoteAt, a.lastEmoteAt);
       this.leave(ws);
       ws.serializeAttachment({ ...a, gone: true });
       ws.close(4002, 'moved');
     }
+    return lastEmoteAt;
   }
 
   private leave(ws: WebSocket): void {

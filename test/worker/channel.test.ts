@@ -223,3 +223,50 @@ describe('zone change', () => {
     expect(await openSockets('meadow', a.welcome.ch)).toBe(1);
   });
 });
+
+// Also last: the emote rows these leave behind are what they test.
+describe('emote limit per player across channels', () => {
+  const emoted = async (p: Player) => {
+    p.client.send({ t: 'emote', id: 'wave' });
+    await p.client.next((m) => m.t === 'emote');
+  };
+  const limited = async (p: Player) => {
+    p.client.send({ t: 'emote', id: 'wave' });
+    return p.client.next((m) => m.t === 'error' || m.t === 'emote');
+  };
+  const moveTo = (p: Player, zone: string) =>
+    prod('/api/zone', { cookie: p.cookie, body: { zone } });
+
+  it('holds across a zone change', async () => {
+    const a = await join('meadow');
+    await emoted(a);
+    expect((await moveTo(a, 'town')).status).toBe(200);
+    const moved = await connect(a.cookie, a.name);
+    expect(moved.welcome).toMatchObject({ zone: 'town' });
+    expect(await limited(moved)).toMatchObject({ t: 'error', code: 'rate_limited' });
+  });
+
+  it('holds across a zone change after the old channel object was evicted', async () => {
+    const a = await join('meadow');
+    await emoted(a);
+    await evictDurableObject(channel('meadow', a.welcome.ch));
+    expect((await moveTo(a, 'town')).status).toBe(200);
+    const moved = await connect(a.cookie, a.name);
+    expect(await limited(moved)).toMatchObject({ t: 'error', code: 'rate_limited' });
+  });
+
+  it('holds when a reconnect lands in another channel of the same zone (old one evicted)', async () => {
+    const a = await join('meadow');
+    const b = await join('meadow');
+    expect(b.welcome.ch).toBe(a.welcome.ch);
+    await emoted(a);
+    a.client.close();
+    await b.client.next((m) => m.t === 'leave');
+    await evictDurableObject(channel('meadow', a.welcome.ch));
+    const c = await join('meadow'); // takes the free place: a's old channel is full again
+    expect(c.welcome.ch).toBe(a.welcome.ch);
+    const back = await connect(a.cookie, a.name);
+    expect(back.welcome.ch).not.toBe(a.welcome.ch);
+    expect(await limited(back)).toMatchObject({ t: 'error', code: 'rate_limited' });
+  });
+});
