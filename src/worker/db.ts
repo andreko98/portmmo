@@ -25,6 +25,8 @@ export interface CharacterRow {
   created_at: number;
   /** Channel the character was last admitted to, "<zone>:<n>"; null before the first connection. */
   channel: string | null;
+  /** Change budget state (ms): see changeBudget in app.ts. */
+  change_tat: number;
 }
 
 export class Db {
@@ -73,7 +75,7 @@ export class Db {
   async saveCharacter(row: CharacterRow): Promise<boolean> {
     const changed = await this.run(
       `UPDATE characters SET level = ?, xp = ?, gold = ?, zone = ?, window_start = ?,
-         last_claim_at = ?, weapon = ?, armor = ?, inventory = ?, rev = rev + 1
+         last_claim_at = ?, weapon = ?, armor = ?, inventory = ?, change_tat = ?, rev = rev + 1
        WHERE id = ? AND rev = ?`,
       row.level,
       row.xp,
@@ -84,6 +86,7 @@ export class Db {
       row.weapon,
       row.armor,
       row.inventory,
+      row.change_tat,
       row.id,
       row.rev,
     );

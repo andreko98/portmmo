@@ -70,6 +70,7 @@ const pt = {
     bad_item: 'Esse item não serve para isso.',
     level_too_low: 'Esta zona pede um nível maior (veja a faixa no botão).',
     conflict: 'Outra ação chegou antes. Tente de novo.',
+    too_many_actions: 'Muitas mudanças seguidas. Espere um minuto e tente de novo.',
     generic: 'Algo deu errado. Tente de novo.',
   } as Record<string, string>,
   items: {
@@ -158,6 +159,7 @@ const en: Strings = {
     bad_item: 'That item cannot be used for this.',
     level_too_low: 'This zone needs a higher level (see the range on its button).',
     conflict: 'Another action got there first. Please try again.',
+    too_many_actions: 'Too many changes in a row. Wait a minute and try again.',
     generic: 'Something went wrong. Please try again.',
   },
   items: {

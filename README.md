@@ -66,7 +66,7 @@ Everything below changes your Cloudflare account, so none of it has been done.
    npx wrangler deploy
    curl https://portmmo.<your-subdomain>.workers.dev/api/health
    ```
-   Expected: `{"status":"ok","migration":"0002_channel.sql"}`. The first deploy also creates the
+   Expected: `{"status":"ok","migration":"0003_change_budget.sql"}`. The first deploy also creates the
    `ZoneChannel` Durable Object class (migration `v1`, SQLite-backed, as Workers Free requires).
 
 After the first day online, compare the dashboard's Workers, D1 and Durable Objects metrics with

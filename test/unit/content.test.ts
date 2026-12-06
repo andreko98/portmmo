@@ -43,7 +43,13 @@ describe('content', () => {
         expect(s.zoneHint[id], `${s.htmlLang} ${id}`).toBeTruthy();
       }
       for (const id of EMOTES) expect(s.emoteNames[id], `${s.htmlLang} ${id}`).toBeTruthy();
-      for (const code of ['level_too_low', 'stack_full', 'not_enough_gold', 'bad_item']) {
+      for (const code of [
+        'level_too_low',
+        'stack_full',
+        'not_enough_gold',
+        'bad_item',
+        'too_many_actions',
+      ]) {
         expect(s.errors[code], `${s.htmlLang} ${code}`).toBeTruthy();
       }
     }

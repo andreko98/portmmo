@@ -38,7 +38,14 @@ export class TestClock {
     this.offset += ms;
   }
   fetch = (path: string, call: Call = {}, overrides: Partial<Env> = {}): Promise<Response> =>
-    handle(request(path, call), { ...env, ...overrides }, { now: () => Date.now() + this.offset });
+    handle(
+      request(path, call),
+      { ...env, ...overrides },
+      {
+        now: () => Date.now() + this.offset,
+        reportUsage: true, // D1 rows and DO requests per response, from D1 meta
+      },
+    );
 }
 
 /** Cookie value from a Set-Cookie header. */

@@ -40,6 +40,25 @@ interface Context {
 
 const MAX_BODY_BYTES = 1024;
 
+/** Zone, gear and shop changes: CHANGE_BURST at once, then one per CHANGE_INTERVAL_MS. */
+export const CHANGE_BURST = 10;
+export const CHANGE_INTERVAL_MS = 60_000;
+
+/**
+ * Spends one change from the character's budget (generic cell rate algorithm on change_tat). Returns
+ * the row to save, or a 429 answer when the budget is empty; then nothing is written.
+ */
+function changeBudget(row: CharacterRow, now: number): CharacterRow | Response {
+  const tat = Math.max(row.change_tat, now) + CHANGE_INTERVAL_MS;
+  const retryAfterMs = tat - now - CHANGE_BURST * CHANGE_INTERVAL_MS;
+  if (retryAfterMs > 0) {
+    return json({ error: 'too_many_actions', retryAfterMs }, 429, {
+      'Retry-After': String(Math.ceil(retryAfterMs / 1000)),
+    });
+  }
+  return { ...row, change_tat: tat };
+}
+
 export async function handle(request: Request, env: Env, deps: Deps): Promise<Response> {
   const db = new Db(env.DB);
   let response: Response;
@@ -232,7 +251,8 @@ async function changeZone(c: Context, row: CharacterRow): Promise<Response> {
   // The level after paying pending progress counts; when it is too low nothing is saved.
   const minLevel = ZONES[zone]!.minLevel;
   if (settled.row.level < minLevel) return fail(403, 'level_too_low', { minLevel });
-  const next = { ...settled.row, zone };
+  const next = changeBudget({ ...settled.row, zone }, now);
+  if (next instanceof Response) return next;
   if (!(await c.db.saveCharacter(next))) return fail(409, 'conflict');
   await leaveOldChannel(c, row);
   return json({ claim: settled.claim, state: publicState(next, now) });
@@ -261,7 +281,11 @@ async function buy(c: Context, row: CharacterRow): Promise<Response> {
   const owned = inventory[item] ?? 0;
   if (owned >= MAX_STACK) return fail(409, 'stack_full');
   inventory[item] = owned + 1;
-  const next = { ...row, gold: row.gold - price, inventory: JSON.stringify(inventory) };
+  const next = changeBudget(
+    { ...row, gold: row.gold - price, inventory: JSON.stringify(inventory) },
+    c.deps.now(row.id),
+  );
+  if (next instanceof Response) return next;
   // Conditional on rev: two purchases racing for the same gold cannot both be saved.
   if (!(await c.db.saveCharacter(next))) return fail(409, 'conflict');
   return json({ claim: null, state: publicState(next, c.deps.now(row.id)) });
@@ -279,7 +303,8 @@ async function equip(c: Context, row: CharacterRow): Promise<Response> {
   const now = c.deps.now(row.id);
   if (row[slot] === item) return json({ claim: null, state: publicState(row, now) });
   const settled = settleBeforeChange(row, now);
-  const next = { ...settled.row, [slot]: item };
+  const next = changeBudget({ ...settled.row, [slot]: item }, now);
+  if (next instanceof Response) return next;
   if (!(await c.db.saveCharacter(next))) return fail(409, 'conflict');
   return json({ claim: settled.claim, state: publicState(next, now) });
 }
