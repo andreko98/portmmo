@@ -84,6 +84,37 @@ describe('claim', () => {
     expect((await post('/api/claim')).status).toBe(200);
   });
 
+  it('a later claim pays only the time since the previous claim, never that window again', async () => {
+    await post('/api/zone', { zone: 'meadow' });
+    clock.advance(2 * HOUR);
+    const first = await post('/api/claim');
+    expect(first.status).toBe(200);
+    const after = await row();
+    // The next window starts at the claim, minus only the unfinished fight it carries over.
+    expect(first.body.state.serverNow - after.window_start).toBeLessThan(60_000);
+    clock.advance(61_000);
+    const second = await post('/api/claim');
+    expect(second.status).toBe(200);
+    const expected = computeProgress({
+      level: after.level,
+      xp: after.xp,
+      zone: 'meadow',
+      weapon: null,
+      armor: null,
+      seed: after.seed,
+      windowStart: after.window_start,
+      now: second.body.state.serverNow,
+    });
+    expect(second.body.claim).toMatchObject({
+      elapsedMs: expected.elapsedMs,
+      kills: expected.kills,
+      xp: expected.xpGained,
+      gold: expected.goldGained,
+    });
+    expect(second.body.claim!.elapsedMs).toBeLessThan(2 * 60_000);
+    expect(second.body.state.gold).toBe(first.body.state.gold + second.body.claim!.gold);
+  });
+
   it('concurrent duplicate claims: exactly one pays', async () => {
     await post('/api/zone', { zone: 'meadow' });
     const start = (await me()).gold;
