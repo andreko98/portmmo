@@ -54,6 +54,43 @@ const RETURN_GRACE_MS = 5000;
 let emoteLockedUntil = 0;
 let scene: Scene | null = null;
 
+// ---------------------------------------------------------------- tabs
+
+/**
+ * The panels are tabs (WAI-ARIA tabs pattern, selection follows focus): Left/Right move to the
+ * previous/next tab and wrap, Home/End to the first/last; only the selected tab is in the Tab order.
+ * The tabs are never re-rendered, so a server update cannot change the open tab or move focus.
+ */
+const tabs = [...document.querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+
+function selectTab(tab: HTMLButtonElement): void {
+  for (const t of tabs) {
+    const selected = t === tab;
+    t.setAttribute('aria-selected', String(selected));
+    t.tabIndex = selected ? 0 : -1;
+    $(t.getAttribute('aria-controls')!).hidden = !selected;
+  }
+}
+
+const TAB_KEYS: Record<string, (i: number) => number> = {
+  ArrowRight: (i) => (i + 1) % tabs.length,
+  ArrowLeft: (i) => (i - 1 + tabs.length) % tabs.length,
+  Home: () => 0,
+  End: () => tabs.length - 1,
+};
+
+for (const [i, tab] of tabs.entries()) {
+  tab.addEventListener('click', () => selectTab(tab));
+  tab.addEventListener('keydown', (event) => {
+    const move = TAB_KEYS[event.key];
+    if (!move) return;
+    event.preventDefault();
+    const next = tabs[move(i)]!;
+    selectTab(next);
+    next.focus();
+  });
+}
+
 // ---------------------------------------------------------------- rendering
 
 function text(id: string, value: string): void {
@@ -96,13 +133,12 @@ function renderStatic(): void {
   }
   const name = stored('name');
   text('play', name ? s.continueAs(name) : s.play);
-  text('char-title', s.character);
-  text('zone-title', s.zone);
+  $('tabs').setAttribute('aria-label', s.panels);
+  for (const tab of tabs)
+    tab.textContent = s[tab.dataset['tab'] as 'character' | 'bag' | 'shop' | 'zone' | 'emotes'];
   text('progress-title', s.progress);
   text('gear-title', s.equipment);
   text('bag-title', s.bag);
-  text('shop-title', s.shop);
-  text('emotes-title', s.emotes);
   text('players-title', s.playersHere);
   text('dev-title', s.devClock);
   text('advance', s.advance);
@@ -191,7 +227,6 @@ function bonusText(id: string): string {
 }
 
 function renderShop(itemName: (id: string) => string, st: GameState): void {
-  $('shop-card').hidden = false;
   $('shop').replaceChildren(
     ...Object.entries(SHOP).map(([id, price]) => {
       const li = document.createElement('li');

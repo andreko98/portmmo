@@ -136,12 +136,20 @@ p {
   color: #ffb4a8;
 }
 
-/* Game screen */
+/* Game screen: exactly one screen tall; the page never scrolls (a long panel scrolls inside itself). */
+.game {
+  height: 100vh;
+  height: 100dvh;
+  display: flex;
+  flex-direction: column;
+}
+
 .bar {
+  flex: none;
   display: flex;
   align-items: center;
   gap: 1rem;
-  padding: 0.5rem 1rem;
+  padding: 0.25rem 1rem;
   border-bottom: 1px solid var(--line);
 }
 
@@ -157,33 +165,49 @@ p {
 }
 
 .layout {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
   display: grid;
   grid-template-columns: minmax(0, 1fr) 22rem;
+  grid-template-rows: minmax(0, 1fr);
   gap: 1rem;
   padding: 1rem;
   max-width: 80rem;
   margin: 0 auto;
 }
 
-@media (max-width: 52rem) {
-  .layout {
-    grid-template-columns: minmax(0, 1fr);
-    padding: 0.75rem;
-  }
+.scene {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-height: 0;
 }
 
-.scene {
-  display: grid;
-  gap: 0.75rem;
-  align-content: start;
+.scene__head {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0 1rem;
 }
 
 .scene__title {
   font-size: 1.4rem;
+  margin: 0;
+}
+
+/* The canvas takes the room left over and keeps its 800:360 shape (largest size that fits). */
+.scene__view {
+  flex: 1 1 0;
+  min-height: 0;
+  container-type: size;
 }
 
 .scene__canvas {
-  width: 100%;
+  display: block;
+  width: min(100cqw, 100cqh * 800 / 360);
   aspect-ratio: 800 / 360;
   border-radius: 10px;
   border: 1px solid var(--line);
@@ -196,20 +220,78 @@ p {
 }
 
 .panel {
-  display: grid;
-  gap: 0.75rem;
-  align-content: start;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-height: 0;
 }
 
-.card {
+.tabs {
+  flex: none;
+  display: flex;
+  gap: 0.25rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.tab {
+  font: inherit;
+  font-size: 0.9rem;
+  flex: 1 1 auto;
+  min-height: 44px;
+  padding: 0.25rem 0.4rem;
+  border: 1px solid transparent;
+  border-bottom: 0;
+  border-radius: 8px 8px 0 0;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.tab[aria-selected='true'] {
+  background: var(--card);
+  border-color: var(--line);
+  color: #e8edf5;
+  font-weight: 700;
+  box-shadow: inset 0 3px 0 var(--gold);
+}
+
+.tabpanel {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
   background: var(--card);
   border: 1px solid var(--line);
   border-radius: 10px;
   padding: 0.9rem;
 }
 
-.card--dev {
-  border-style: dashed;
+.dev {
+  margin-top: 0.75rem;
+  padding-top: 0.75rem;
+  border-top: 1px dashed var(--line);
+}
+
+/* Phone: scene on top (its natural size), the tabs fill the rest of the screen. */
+@media (max-width: 52rem) {
+  .layout {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr);
+    gap: 0.5rem;
+    padding: 0.5rem 0.75rem;
+  }
+
+  .scene__title {
+    font-size: 1.15rem;
+  }
+
+  .scene__view {
+    flex: none;
+    height: min((100vw - 1.5rem) * 360 / 800, 32vh);
+  }
+
+  .tabpanel {
+    padding: 0.6rem 0.75rem;
+  }
 }
 
 .stats {
@@ -267,7 +349,8 @@ p {
 }
 
 .status {
+  flex: none;
   min-height: 1.5em;
-  margin-top: 0.5rem;
+  margin: 0;
   color: var(--muted);
 }

@@ -1,12 +1,13 @@
 // Browser flow (brief item 3) against a running dev server (`npm run launch`), in PT and EN at 1280
 // and 390 px: new guest -> generated name -> zone -> dev clock +2 h -> claim -> numbers rise as the
 // server says -> claiming again pays nothing -> equip changes stats -> shop purchase -> second zone ->
-// emote round trip -> reload keeps the state. Then, in PT and EN: a channel reset caused by a
-// flooding raw client is invisible to the other players, and a real loss is still reported.
+// emote round trip -> reload keeps the state. Then, in PT and EN: the page never scrolls and the scene
+// stays visible with each tab open; a channel reset caused by a flooding raw client is invisible to
+// the other players, and a real loss is still reported.
 // Screenshots and a JSON log go to artifacts/e2e.
 //
-//   CHROME_PATH=<chrome.exe> node scripts/e2e.mjs [--base http://127.0.0.1:8790] [--only reset]
-/* global document, getComputedStyle, window, MutationObserver -- used inside page.evaluate
+//   CHROME_PATH=<chrome.exe> node scripts/e2e.mjs [--base http://127.0.0.1:8790] [--only reset|layout]
+/* global document, getComputedStyle, window, MutationObserver, innerWidth, innerHeight -- used inside page.evaluate
    callbacks, which run in the page */
 import { randomBytes } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -18,7 +19,7 @@ import { chromium } from 'playwright-core';
 const { values } = parseArgs({
   options: {
     base: { type: 'string', default: 'http://127.0.0.1:8790' },
-    // `reset`: only the channel reset and connection loss cases.
+    // `reset`: only the channel reset and connection loss cases; `layout`: only the no-scroll case.
     only: { type: 'string', default: 'all' },
   },
 });
@@ -81,8 +82,10 @@ async function stat(page, label) {
 
 async function run(browser, lang, width, log) {
   const tag = `${lang}-${width}`;
-  const context = await browser.newContext({ viewport: { width, height: 900 } });
+  const height = width === 1280 ? 720 : 844;
+  const context = await browser.newContext({ viewport: { width, height } });
   const page = await context.newPage();
+  const tab = (name) => page.locator(`#tab-${name}`).click();
   const errors = [];
   page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
   page.on('pageerror', (e) => errors.push(e.message));
@@ -133,6 +136,7 @@ async function run(browser, lang, width, log) {
     log,
   );
 
+  await tab('zones');
   const zone = await json('/api/zone', () =>
     page.getByRole('button', { name: new RegExp(ZONE[lang]) }).click(),
   );
@@ -160,6 +164,7 @@ async function run(browser, lang, width, log) {
   await page.locator('#channel', { hasText: `· ${welcome.players.length} ` }).waitFor();
   log.push(`ok   UI channel line: ${await page.locator('#channel').textContent()}`);
 
+  await tab('character');
   await page.locator('#dev').waitFor();
   const [me] = await Promise.all([
     page.waitForResponse((r) => new URL(r.url()).pathname === '/api/me'),
@@ -229,6 +234,7 @@ async function run(browser, lang, width, log) {
   );
 
   const atkBefore = await stat(page, t.atk);
+  await tab('bag');
   const equip = await json('/api/equip', () =>
     page.locator('#bag').getByRole('button', { name: t.equip }).first().click(),
   );
@@ -243,7 +249,8 @@ async function run(browser, lang, width, log) {
     log,
   );
 
-  check(await page.locator('#shop-card').isVisible(), 'shop shown', log);
+  await tab('shop');
+  check(await page.locator('#shop').isVisible(), 'shop tab shown', log);
   const buy = await json('/api/buy', () =>
     page
       .locator('#shop')
@@ -271,6 +278,11 @@ async function run(browser, lang, width, log) {
     'bought item listed in the bag',
     log,
   );
+  await page.screenshot({ path: join(out, `${tag}-tab-shop.png`) });
+  await tab('bag');
+  await page.screenshot({ path: join(out, `${tag}-tab-bag.png`) });
+
+  await tab('zones');
 
   const ridge = await json('/api/zone', () =>
     page.getByRole('button', { name: new RegExp(RIDGE[lang]) }).click(),
@@ -292,6 +304,7 @@ async function run(browser, lang, width, log) {
   );
   await page.locator('#scene-title', { hasText: RIDGE[lang] }).waitFor();
 
+  await tab('emotes');
   await page.locator('#emote-bar button').first().click();
   await page.waitForTimeout(500);
   check(
@@ -389,9 +402,10 @@ async function keyboard(browser, log) {
     const now = await focused();
     if (now.key || now.id) seen.set(now.key || now.id, now.ring);
   }
+  // Only the selected tab is in the Tab order (roving tabindex); the others are reached with arrows.
   const buttons = await page.evaluate(() =>
     [...document.querySelectorAll('#game button')]
-      .filter((b) => b.offsetParent !== null)
+      .filter((b) => b.offsetParent !== null && b.tabIndex >= 0)
       .map((b) => b.dataset.key || b.id || b.textContent.trim()),
   );
   const missed = buttons.filter((b) => !seen.has(b));
@@ -407,6 +421,50 @@ async function keyboard(browser, log) {
     log,
   );
 
+  // Tabs (WAI-ARIA tabs pattern): arrows move and wrap, Home/End, selection follows focus.
+  const tabState = () =>
+    page.evaluate(() => {
+      const tabs = [...document.querySelectorAll('[role="tab"]')];
+      const selected = tabs.filter((x) => x.getAttribute('aria-selected') === 'true');
+      const open = [...document.querySelectorAll('[role="tabpanel"]')].filter((x) => !x.hidden);
+      return {
+        focused: document.activeElement?.id ?? '',
+        selected: selected.map((x) => x.id).join(','),
+        inTabOrder: tabs
+          .filter((x) => x.tabIndex === 0)
+          .map((x) => x.id)
+          .join(','),
+        open: open.map((x) => x.id).join(','),
+        controls: selected.map((x) => x.getAttribute('aria-controls')).join(','),
+        ring: `${getComputedStyle(document.activeElement).outlineStyle} ${getComputedStyle(document.activeElement).outlineWidth}`,
+      };
+    });
+  const expectTab = async (key, id, what) => {
+    await page.keyboard.press(key);
+    const s = await tabState();
+    check(
+      s.focused === `tab-${id}` &&
+        s.selected === `tab-${id}` &&
+        s.inTabOrder === `tab-${id}` &&
+        s.open === `panel-${id}` &&
+        s.controls === `panel-${id}` &&
+        s.ring === 'solid 3px',
+      `${key}: ${what} (${JSON.stringify(s)})`,
+      log,
+    );
+  };
+  await page.locator('#tab-character').focus();
+  await expectTab('ArrowRight', 'bag', 'next tab selected, focused, only it in the Tab order');
+  await expectTab('End', 'emotes', 'last tab');
+  await expectTab('ArrowRight', 'character', 'wraps to the first');
+  await expectTab('ArrowLeft', 'emotes', 'wraps to the last');
+  await expectTab('Home', 'character', 'first tab');
+  const openTab = async (id) => {
+    await page.locator('[role="tab"][tabindex="0"]').focus();
+    while ((await tabState()).selected !== `tab-${id}`) await page.keyboard.press('ArrowRight');
+  };
+
+  await openTab('zones');
   await page.locator('[data-key="zone:meadow"]').focus();
   check((await press('Enter', '/api/zone')) === 200, 'Enter on a zone button moves there', log);
   check(
@@ -415,6 +473,7 @@ async function keyboard(browser, log) {
     log,
   );
   await waitForFrame(frames, (m) => m.t === 'welcome' && m.zone === 'meadow', page);
+  await openTab('emotes');
   await page.locator('[data-key="emote:wave"]').focus();
   await page.keyboard.press('Space');
   await page.waitForTimeout(300);
@@ -424,6 +483,7 @@ async function keyboard(browser, log) {
     log,
   );
   check((await focused()).key === 'emote:wave', 'focus stays on the emote button', log);
+  await openTab('shop');
   await page.locator('[data-key="shop:oak_club"]').focus();
   check((await press('Enter', '/api/buy')) === 403, 'Enter on Buy without gold answers 403', log);
   check(
@@ -432,6 +492,32 @@ async function keyboard(browser, log) {
     log,
   );
   check((await focused()).key === 'shop:oak_club', 'focus stays on the Buy button', log);
+
+  // Server updates while the shop tab is open: another player joins the channel and waves, and the
+  // 1 s pending timer runs. The open tab and the focus must not change.
+  const other = await rawPlayer('meadow');
+  await waitForFrame(frames, (m) => m.t === 'join' && m.p.name === other.name, page);
+  other.ws.send('{"t":"emote","id":"wave"}');
+  await waitForFrame(frames, (m) => m.t === 'emote' && m.from === other.pid, page);
+  await page.waitForTimeout(1200);
+  const kept = await tabState();
+  check(
+    kept.selected === 'tab-shop' &&
+      kept.open === 'panel-shop' &&
+      (await focused()).key === 'shop:oak_club',
+    `a join, an emote and the timer keep the shop tab open and focus on Buy (${kept.selected})`,
+    log,
+  );
+  other.ws.close();
+  await openTab('character');
+  await page.locator('#claim').focus();
+  const claimed = await press('Enter', '/api/claim');
+  const afterClaim = await tabState();
+  check(
+    afterClaim.selected === 'tab-character' && afterClaim.focused === 'claim',
+    `the claim result (${claimed}) keeps the tab and the focus on Claim`,
+    log,
+  );
   await context.close();
 }
 
@@ -509,6 +595,34 @@ async function rawGuest() {
   const cookie = /__Host-pm=[^;]+/.exec(guest.headers.get('set-cookie') ?? '')?.[0];
   if (!cookie) throw new Error(`guest -> ${guest.status}`);
   return cookie;
+}
+
+/** A player outside the browser, in the given zone's channel. */
+async function rawPlayer(zone) {
+  const ip = randomIp();
+  const post = (path, body, cookie) =>
+    fetch(`${base}${path}`, {
+      method: 'POST',
+      headers: {
+        Origin: base,
+        'Content-Type': 'application/json',
+        'CF-Connecting-IP': ip,
+        ...(cookie ? { Cookie: cookie } : {}),
+      },
+      body: JSON.stringify(body),
+    });
+  const guest = await post('/api/guest', {});
+  const cookie = /__Host-pm=[^;]+/.exec(guest.headers.get('set-cookie') ?? '')?.[0];
+  const { name } = (await guest.json()).state;
+  const moved = await post('/api/zone', { zone }, cookie);
+  if (moved.status !== 200) throw new Error(`raw player zone -> ${moved.status}`);
+  const ws = new WebSocket(`${base.replace(/^http/, 'ws')}/api/ws`, {
+    headers: { Origin: base, Cookie: cookie },
+  });
+  const welcome = await new Promise((resolve) => {
+    ws.onmessage = (e) => JSON.parse(e.data).t === 'welcome' && resolve(JSON.parse(e.data));
+  });
+  return { ws, name, pid: welcome.you };
 }
 
 /**
@@ -617,6 +731,11 @@ async function resetWith(players, slow, log, lang) {
   const flooder = await rawFlooder();
   await until(() => same(n + 1), 5000, 'the flooder listed in both pages');
   const before = await Promise.all(players.map((p) => p.page.locator('#channel').textContent()));
+  check(
+    (await players[0].page.locator('#channel').getAttribute('role')) === 'status',
+    'the channel line is a polite live region (role="status"), so what it shows is announced',
+    log,
+  );
   check(before[0] === before[1], `both in "${before[0]}" with the flooder`, log);
   for (const p of players) await p.mark('flood');
   const requestsBefore = players.map((p) => p.requests.length);
@@ -723,6 +842,15 @@ async function outage(browser, lang, log) {
     for (const ws of live.splice(0)) ws.close({ code: 1006 });
     await until(async () => refused >= 2, 10_000, 'two refused reconnects');
     const during = await line();
+    const announced = await player.page
+      .getByRole('status')
+      .filter({ hasText: LOST[lang] })
+      .getAttribute('id');
+    check(
+      announced === 'channel',
+      `outage: the lost text is in the live region #${announced}`,
+      log,
+    );
     check(
       during.includes(LOST[lang]),
       `outage: after ${refused} refused reconnects the line says "${during}"`,
@@ -746,10 +874,132 @@ async function outage(browser, lang, log) {
   }
 }
 
+// ---------------------------------------------------------------- layout (P1)
+
+const VIEWPORTS = [
+  [1280, 720],
+  [1366, 768],
+  [390, 844],
+  [360, 640],
+];
+const TABS = ['character', 'bag', 'shop', 'zones', 'emotes'];
+const TAB_NAMES = {
+  pt: ['Personagem', 'Bolsa', 'Loja', 'Zonas', 'Emotes'],
+  en: ['Character', 'Bag', 'Shop', 'Zones', 'Emotes'],
+};
+
+/** Page scroll size, and where the canvas, the open panel and the status line are. */
+function measure(page) {
+  return page.evaluate(() => {
+    const doc = document.scrollingElement;
+    const box = (el) => el.getBoundingClientRect();
+    const inside = (r) =>
+      r.top >= 0 && r.left >= 0 && r.bottom <= innerHeight + 0.5 && r.right <= innerWidth + 0.5;
+    const m = {
+      scroll: `${doc.scrollWidth}x${doc.scrollHeight}`,
+      view: `${innerWidth}x${innerHeight}`,
+    };
+    m.noScroll = doc.scrollWidth <= innerWidth && doc.scrollHeight <= innerHeight;
+    const canvas = document.getElementById('canvas');
+    if (canvas.offsetParent === null) return m;
+    const c = box(canvas);
+    m.canvas = `${Math.round(c.width)}x${Math.round(c.height)}`;
+    m.canvasWidth = c.width;
+    // Visible and not covered: inside the window, and the top element at its center and corners.
+    m.canvasShown =
+      inside(c) &&
+      [0.5, 0.03, 0.97].every((x) =>
+        [0.5, 0.03, 0.97].every(
+          (y) => document.elementFromPoint(c.left + c.width * x, c.top + c.height * y) === canvas,
+        ),
+      );
+    const panel = document.querySelector('[role="tabpanel"]:not([hidden])');
+    m.panel = panel.id;
+    m.panelHeight = Math.round(box(panel).height);
+    m.panelShown = inside(box(panel));
+    m.panelScrolls = panel.scrollHeight > panel.clientHeight;
+    // Content taller than the panel must be reachable by scrolling the panel, never cut off.
+    m.panelReachable =
+      !m.panelScrolls || ['auto', 'scroll'].includes(getComputedStyle(panel).overflowY);
+    const tabs = document.getElementById('tabs');
+    m.tabsFit = tabs.scrollWidth <= tabs.clientWidth && inside(box(tabs));
+    m.statusShown = inside(box(document.getElementById('status')));
+    return m;
+  });
+}
+
+/**
+ * No page scroll, PT or EN, at 1280x720, 1366x768, 390x844 and 360x640: on the start screen and on
+ * the game screen with each tab open. The canvas stays whole and uncovered, the open panel, the tabs
+ * and the status line stay inside the window (a long panel scrolls inside itself), and switching
+ * tabs sends nothing (no HTTP request, no WebSocket message).
+ */
+async function layout(browser, lang, log) {
+  const context = await browser.newContext({
+    viewport: { width: 1280, height: 720 },
+    extraHTTPHeaders: { 'CF-Connecting-IP': randomIp() },
+  });
+  const page = await context.newPage();
+  const requests = [];
+  const sent = [];
+  page.on('request', (r) => requests.push(r.url()));
+  page.on('websocket', (ws) => ws.on('framesent', (f) => sent.push(String(f.payload))));
+  try {
+    await page.goto(`${base}/?lang=${lang}`, { waitUntil: 'networkidle' });
+    for (const [width, height] of VIEWPORTS) {
+      await page.setViewportSize({ width, height });
+      const m = await measure(page);
+      check(m.noScroll, `start ${width}x${height}: no page scroll (${m.scroll} in ${m.view})`, log);
+    }
+    await page.getByRole('button', { name: TEXT[lang].play, exact: true }).click();
+    await page.locator('#channel', { hasText: '·' }).waitFor();
+    const names = await page.getByRole('tab').allTextContents();
+    check(names.join(',') === TAB_NAMES[lang].join(','), `tabs: ${names.join(', ')}`, log);
+    let switches = 0;
+    const before = { requests: requests.length, sent: sent.length };
+    for (const [width, height] of VIEWPORTS) {
+      await page.setViewportSize({ width, height });
+      const inside = [];
+      for (const tab of TABS) {
+        await page.locator(`#tab-${tab}`).click();
+        switches++;
+        await page.waitForTimeout(50);
+        const m = await measure(page);
+        if (m.panelScrolls) inside.push(tab);
+        check(
+          m.noScroll &&
+            m.canvasShown &&
+            m.canvasWidth >= 300 &&
+            m.panel === `panel-${tab}` &&
+            m.panelShown &&
+            m.panelHeight >= 100 &&
+            m.panelReachable &&
+            m.tabsFit &&
+            m.statusShown,
+          `${width}x${height} ${tab}: no page scroll (${m.scroll}), canvas ${m.canvas} whole and uncovered, panel ${m.panelHeight} px inside the window${m.panelScrolls ? ' (scrolls inside)' : ''}`,
+          log,
+        );
+      }
+      log.push(
+        `     ${width}x${height}: panels that scroll inside themselves: ${inside.join(', ') || 'none'}`,
+      );
+    }
+    await page.waitForTimeout(500);
+    const extra = requests.slice(before.requests);
+    check(
+      extra.length === 0 && sent.length === before.sent,
+      `${switches} tab switches: ${extra.length} HTTP requests, ${sent.length - before.sent} WebSocket messages`,
+      log,
+    );
+  } finally {
+    await context.close();
+  }
+}
+
 const browser = await chromium.launch({ executablePath });
 const results = {};
 let failed = false;
-for (const lang of values.only === 'reset' ? [] : ['pt', 'en']) {
+for (const lang of values.only === 'all' ? ['pt', 'en'] : []) {
   for (const width of [1280, 390]) {
     const tag = `${lang}-${width}`;
     const log = (results[tag] = []);
@@ -763,11 +1013,16 @@ for (const lang of values.only === 'reset' ? [] : ['pt', 'en']) {
   }
 }
 const cases = [
-  ...(values.only === 'reset' ? [] : [['keyboard-en-1280', keyboard]]),
-  ...['pt', 'en'].flatMap((lang) => [
-    [`reset-${lang}`, (b, log) => reset(b, lang, log)],
-    [`outage-${lang}`, (b, log) => outage(b, lang, log)],
-  ]),
+  ...(values.only === 'all' ? [['keyboard-en-1280', keyboard]] : []),
+  ...(values.only === 'reset'
+    ? []
+    : ['pt', 'en'].map((lang) => [`layout-${lang}`, (b, log) => layout(b, lang, log)])),
+  ...(values.only === 'layout'
+    ? []
+    : ['pt', 'en'].flatMap((lang) => [
+        [`reset-${lang}`, (b, log) => reset(b, lang, log)],
+        [`outage-${lang}`, (b, log) => outage(b, lang, log)],
+      ])),
 ];
 for (const [tag, play] of cases) {
   const log = (results[tag] = []);

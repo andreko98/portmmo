@@ -19,7 +19,8 @@ const pt = {
   gold: 'Ouro',
   atk: 'Ataque',
   def: 'Defesa',
-  zone: 'Zona',
+  zone: 'Zonas',
+  panels: 'Painéis do jogo',
   zones: { town: 'Vila', meadow: 'Campina Orvalhada', ridge: 'Encosta das Cinzas' } as Record<
     string,
     string
@@ -117,7 +118,8 @@ const en: Strings = {
   gold: 'Gold',
   atk: 'Attack',
   def: 'Defense',
-  zone: 'Zone',
+  zone: 'Zones',
+  panels: 'Game panels',
   zones: { town: 'Town', meadow: 'Dewy Meadow', ridge: 'Ash Ridge' },
   zoneHint: { town: 'rest', meadow: 'levels 1-5', ridge: 'levels 5-10' },
   progress: 'Progress',

@@ -44,47 +44,131 @@
       </header>
       <main class="layout">
         <section class="scene" aria-labelledby="scene-title">
-          <h1 id="scene-title" class="scene__title" tabindex="-1"></h1>
-          <canvas id="canvas" class="scene__canvas" aria-hidden="true"></canvas>
-          <p id="channel" class="scene__channel"></p>
+          <div class="scene__head">
+            <h1 id="scene-title" class="scene__title" tabindex="-1"></h1>
+            <p id="channel" class="scene__channel" role="status"></p>
+          </div>
+          <div class="scene__view">
+            <canvas id="canvas" class="scene__canvas" aria-hidden="true"></canvas>
+          </div>
           <h2 id="players-title" class="sr-only"></h2>
           <ul id="players" class="sr-only" aria-labelledby="players-title"></ul>
-          <section class="card" aria-labelledby="emotes-title">
-            <h2 id="emotes-title"></h2>
-            <div id="emote-bar" class="emote-bar"></div>
-          </section>
         </section>
 
+        <!-- The page never scrolls: one panel at a time, a long panel scrolls inside itself. -->
         <div class="panel">
-          <section class="card" aria-labelledby="char-title">
-            <h2 id="char-title"></h2>
+          <div id="tabs" class="tabs" role="tablist">
+            <button
+              id="tab-character"
+              class="tab"
+              type="button"
+              role="tab"
+              aria-selected="true"
+              aria-controls="panel-character"
+              data-tab="character"
+            ></button>
+            <button
+              id="tab-bag"
+              class="tab"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-bag"
+              tabindex="-1"
+              data-tab="bag"
+            ></button>
+            <button
+              id="tab-shop"
+              class="tab"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-shop"
+              tabindex="-1"
+              data-tab="shop"
+            ></button>
+            <button
+              id="tab-zones"
+              class="tab"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-zones"
+              tabindex="-1"
+              data-tab="zone"
+            ></button>
+            <button
+              id="tab-emotes"
+              class="tab"
+              type="button"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-emotes"
+              tabindex="-1"
+              data-tab="emotes"
+            ></button>
+          </div>
+          <section
+            id="panel-character"
+            class="tabpanel"
+            role="tabpanel"
+            aria-labelledby="tab-character"
+            tabindex="0"
+          >
             <dl id="stats" class="stats"></dl>
             <progress id="xp-bar" class="xp-bar" max="1" value="0"></progress>
-          </section>
-          <section class="card" aria-labelledby="zone-title">
-            <h2 id="zone-title"></h2>
-            <div id="zones" class="zones"></div>
-          </section>
-          <section class="card" aria-labelledby="progress-title">
             <h2 id="progress-title"></h2>
             <p id="pending"></p>
             <button id="claim" class="button button--primary" type="button"></button>
-            <p id="status" class="status" role="status"></p>
+            <div id="dev" class="dev" hidden>
+              <h2 id="dev-title"></h2>
+              <button id="advance" class="button" type="button"></button>
+            </div>
           </section>
-          <section class="card" aria-labelledby="gear-title">
+          <section
+            id="panel-bag"
+            class="tabpanel"
+            role="tabpanel"
+            aria-labelledby="tab-bag"
+            tabindex="0"
+            hidden
+          >
             <h2 id="gear-title"></h2>
             <p id="gear"></p>
-            <h3 id="bag-title"></h3>
+            <h2 id="bag-title"></h2>
             <ul id="bag" class="list"></ul>
           </section>
-          <section id="shop-card" class="card" aria-labelledby="shop-title" hidden>
-            <h2 id="shop-title"></h2>
+          <section
+            id="panel-shop"
+            class="tabpanel"
+            role="tabpanel"
+            aria-labelledby="tab-shop"
+            tabindex="0"
+            hidden
+          >
             <ul id="shop" class="list"></ul>
           </section>
-          <section id="dev" class="card card--dev" aria-labelledby="dev-title" hidden>
-            <h2 id="dev-title"></h2>
-            <button id="advance" class="button" type="button"></button>
+          <section
+            id="panel-zones"
+            class="tabpanel"
+            role="tabpanel"
+            aria-labelledby="tab-zones"
+            tabindex="0"
+            hidden
+          >
+            <div id="zones" class="zones"></div>
           </section>
+          <section
+            id="panel-emotes"
+            class="tabpanel"
+            role="tabpanel"
+            aria-labelledby="tab-emotes"
+            tabindex="0"
+            hidden
+          >
+            <div id="emote-bar" class="emote-bar"></div>
+          </section>
+          <p id="status" class="status" role="status"></p>
         </div>
       </main>
     </div>
