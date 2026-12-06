@@ -42,7 +42,7 @@ New player (first day): `GET /api/ws 101` ×11, `POST /api/buy 200` ×1, `POST /
 | D1 rows written                                                      | 7                | 13                     |
 | Durable Object requests (lobby upgrades, drops from the old channel) | 10               | 13                     |
 | Incoming WebSocket messages (emotes + closes)                        | 30               | 31                     |
-| Outgoing WebSocket messages received (free)                          | 76               | 80                     |
+| Outgoing WebSocket messages received (free)                          | 80               | 80                     |
 | Durable Object SQL rows read (upper bound)                           | 10               | 13                     |
 | Durable Object SQL rows written                                      | 0                | 0                      |
 | Durable Object events (wake-ups, for the duration model)             | 40               | 44                     |
@@ -56,62 +56,88 @@ its measured cost (1 row read, 1 written;
 
 Returning players (the steady state):
 
-| Free limit (per day)                    | Per player-day | Limit     | Players/day at 25% headroom |
-| --------------------------------------- | -------------- | --------- | --------------------------- |
-| Worker requests (API + upgrades)        | 23             | 100,000   | 3,260                       |
-| DO requests, messages 1:1               | 40             | 100,000   | 1,875                       |
-| DO requests, messages 20:1 (documented) | 11.5           | 100,000   | 6,521                       |
-| DO duration, upper model (GB-s)         | 51.2           | 13,000    | 190                         |
-| D1 rows read                            | 30             | 5,000,000 | 125,000                     |
-| D1 rows written                         | 7              | 100,000   | 10,714                      |
-| DO SQL rows read                        | 10             | 5,000,000 | 375,000                     |
-| DO SQL rows written                     | 0              | 100,000   | no limit reached            |
+| Free limit (per day)                       | Per player-day | Limit     | Players/day at 25% headroom |
+| ------------------------------------------ | -------------- | --------- | --------------------------- |
+| Worker requests (API + upgrades)           | 23             | 100,000   | 3,260                       |
+| DO requests, messages 1:1                  | 40             | 100,000   | 1,875                       |
+| DO requests, messages 20:1 (documented)    | 11.5           | 100,000   | 6,521                       |
+| DO duration, 50 ms per event (GB-s, model) | 0.26           | 13,000    | 38,085                      |
+| D1 rows read                               | 30             | 5,000,000 | 125,000                     |
+| D1 rows written                            | 7              | 100,000   | 10,714                      |
+| DO SQL rows read                           | 10             | 5,000,000 | 375,000                     |
+| DO SQL rows written                        | 0              | 100,000   | no limit reached            |
 
 New players only (every player on their first day; the worst case for D1 writes):
 
-| Free limit (per day)                    | Per player-day | Limit     | Players/day at 25% headroom |
-| --------------------------------------- | -------------- | --------- | --------------------------- |
-| Worker requests (API + upgrades)        | 24             | 100,000   | 3,125                       |
-| DO requests, messages 1:1               | 44             | 100,000   | 1,704                       |
-| DO requests, messages 20:1 (documented) | 14.55          | 100,000   | 5,154                       |
-| DO duration, upper model (GB-s)         | 56.32          | 13,000    | 173                         |
-| D1 rows read                            | 36             | 5,000,000 | 104,166                     |
-| D1 rows written                         | 13             | 100,000   | 5,769                       |
-| DO SQL rows read                        | 13             | 5,000,000 | 288,461                     |
-| DO SQL rows written                     | 0              | 100,000   | no limit reached            |
+| Free limit (per day)                       | Per player-day | Limit     | Players/day at 25% headroom |
+| ------------------------------------------ | -------------- | --------- | --------------------------- |
+| Worker requests (API + upgrades)           | 24             | 100,000   | 3,125                       |
+| DO requests, messages 1:1                  | 44             | 100,000   | 1,704                       |
+| DO requests, messages 20:1 (documented)    | 14.55          | 100,000   | 5,154                       |
+| DO duration, 50 ms per event (GB-s, model) | 0.28           | 13,000    | 34,623                      |
+| D1 rows read                               | 36             | 5,000,000 | 104,166                     |
+| D1 rows written                            | 13             | 100,000   | 5,769                       |
+| DO SQL rows read                           | 13             | 5,000,000 | 288,461                     |
+| DO SQL rows written                        | 0              | 100,000   | no limit reached            |
 
 ### Bottleneck
 
-- With the documented 20:1 message ratio, the first request limit reached is **Worker requests (API + upgrades)**: about
+- With the documented 20:1 message ratio, the first limit reached is **Worker requests (API + upgrades)**: about
   **3,260 returning players a day** (model on measured counts).
 - If every incoming message counted as a full request (1:1), the bottleneck is **DO requests, messages 1:1**:
   about **1,875 players a day**.
-- **Durable Object duration is the open risk.** The upper model below allows about
-  **190 players a day**; the documented rule suggests far more. Which one holds
-  is unverified until deploy.
+- Durable Object duration is not the bottleneck under the documented billing: about
+  **38,085 players a day** at 50 ms per event (model below,
+  unverified until deploy).
 
 ## Durable Object duration (model, unverified until deploy)
 
-Documented rules: "Duration is billed in wall-clock time as long as the Object is active and not
-eligible for hibernation", "Durable Objects that are idle and eligible for hibernation are not
-billed for duration", hibernation happens "after 10 seconds of inactivity", and duration is charged
-for "the 128 MB of memory your Durable Object is allocated". Free: 13,000 GB-s a day.
+Documented billing, from Cloudflare's
+[Durable Objects pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/) and
+[lifecycle](https://developers.cloudflare.com/durable-objects/concepts/durable-object-lifecycle/)
+pages (read 2026-12-06):
 
-- **Upper model:** every event (upgrade, drop, emote, close) wakes the channel object and keeps it billed
-  for 10 s, and no two events share a wake-up: 40 events × 10 s × 0.128 GB =
-  51.2 GB-s per player-day → 190 players a day.
-- **Documented reading:** an object is billed only while it handles an event, because it is
-  "eligible for hibernation" right after. Local emote round trip (client → channel → client, which
-  includes the handler): median 4.6 ms, p95
-  14.6 ms. Even at 50 ms per event:
-  40 × 0.05 s × 0.128 GB = 0.26 GB-s per player-day,
-  so duration would not be the bottleneck.
-- **Busy channel ceiling:** a channel that is never idle for 10 s is billed all day: 86,400 s ×
-  0.128 GB = 11,059 GB-s, close to the whole free allowance. A few busy channels can use the
-  duration budget whatever the player count. Events in a shared channel overlap, so the upper
-  model counts each wake-up once per player and overstates a busy channel's per-player cost.
-- The channel object has no timers or alarms (`test/unit/channel-source.test.ts`), uses the
-  Hibernation API, and sends no keep-alive messages, so an idle channel can hibernate.
+- "Durable Objects are billed for compute duration (wall-clock time) while the Durable Object is
+  actively running"; "A Durable Object incurs duration charges when it is actively executing
+  JavaScript".
+- "Durable Objects that are idle and eligible for hibernation are not billed for duration" …
+  "even before the runtime has hibernated them."
+- Duration is charged for "the 128 MB of memory your Durable Object is allocated, regardless of
+  actual usage". Free plan: "13,000 GB-s / day".
+- Hibernation "can only occur if **all** of the conditions below are true": "No `setTimeout`/
+  `setInterval` scheduled callbacks are set", no unfinished `waitUntil()` work and "no outbound
+  connection remains open", "No WebSocket standard API is used", "No request/event is still being
+  processed".
+- Cloudflare's own WebSocket hibernation example bills only processing time: "it takes 10ms to
+  process a single message", so "each Durable Object will be actively executing JS for 1 second each
+  minute". The pages state no minimum billed time per wake-up.
+
+**Assumption: 50 ms of billed time per event.** An event is anything the channel
+object handles: a join (upgrade), a drop from the old channel, an emote, a close. Derivation: in this
+run the local emote round trip (client → channel → client: the handler plus the loopback network and
+the test client) has a median of 5.9 ms and a
+p95 of 13.3 ms. 50 ms is about
+3.8× that p95, to leave room for slower
+production hardware and for waking from hibernation (the object is created again and reads its
+socket attachments).
+
+- **Per returning player-day:** 40 events × 0.05 s × 0.128 GB =
+  0.26 GB-s → about 38,085 players a day. A shared channel
+  costs the sum of its handlers' time, so this does not grow with the number of players in a
+  channel.
+- **What-if, not the documented rule:** if each event kept the object billed for the 10 s before
+  hibernation ("after 10 seconds of no incoming request or event"), the same events would cost
+  40 × 10 s × 0.128 GB = 51.2 GB-s per
+  player-day → about 190 players a day. Earlier versions of this file used that as
+  an upper model; the pricing page says idle objects that are eligible for hibernation are not billed
+  in that window.
+- **What would break the model:** an object that is not eligible for hibernation is billed for as
+  long as it stays in memory. One channel kept in memory all day is 86,400 s × 0.128 GB = 11,059 GB-s,
+  most of the free allowance. The channel object has no timers or alarms, no `waitUntil`, no
+  outbound requests and uses only the Hibernation API (`test/unit/channel-source.test.ts` fails if
+  one is added), and it sends no keep-alive messages.
+- **Confirm after the first day online:** compare the Durable Objects duration metric in the
+  Cloudflare dashboard with 0.26 GB-s per player-day.
 
 ## Failure paths and reconnects (measured, local; one each)
 
@@ -149,8 +175,8 @@ Not measured by the bot (from code and tests):
 ## CPU (unverified until deploy)
 
 Workers Free allows 10 ms of CPU time per request. Local wall time per API request (includes
-local D1 and the network stack, not CPU): median 27.2 ms,
-p95 39.5 ms, max 39.8 ms. The progress formula,
+local D1 and the network stack, not CPU): median 29.2 ms,
+p95 47.6 ms, max 47.7 ms. The progress formula,
 the heaviest computation, takes under 4 µs per claim even for 12 h
 (`test/unit/progress-bench.test.ts`). Production CPU time is unverified until deploy.
 

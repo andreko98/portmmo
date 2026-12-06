@@ -20,6 +20,14 @@ describe('channel object source', () => {
     expect(source).not.toMatch(/setTimeout|setInterval|setAlarm|\balarm\s*\(|scheduler\.wait/);
   });
 
+  it('stays eligible for hibernation: no waitUntil, no outbound requests, no standard WebSocket API', () => {
+    // Durable Object duration is billed only while the object is not eligible (docs/budget.md).
+    expect(source).not.toMatch(
+      /waitUntil|\.accept\(|addEventListener|cloudflare:sockets|(?<!override )\bfetch\(/,
+    );
+    expect(source).toContain('this.ctx.acceptWebSocket(');
+  });
+
   it('the emote path (webSocketMessage) touches neither D1 nor object storage', () => {
     const emotePath = method('webSocketMessage');
     expect(emotePath).toContain('serializeAttachment');

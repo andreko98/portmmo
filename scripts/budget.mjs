@@ -51,7 +51,9 @@ const FREE = {
   doSqlRowsWritten: 100_000,
 };
 const DO_MEMORY_GB = 0.128; // "128 MB of memory your Durable Object is allocated"
-const HIBERNATE_AFTER_S = 10; // "after 10 seconds of inactivity"
+const HIBERNATE_AFTER_S = 10; // "after 10 seconds of inactivity" (what-if only; idle time is not billed)
+// Active (billed) time assumed per event the channel object handles; derivation in docs/budget.md.
+const ACTIVE_MS_PER_EVENT = 50;
 // Per-operation SQL cost of the channel object, from test/worker/channel-cost.test.ts output.
 const CHANNEL_SQL = { joinRead: 1, recentLeave: { read: 2, written: 5 } };
 // D1 rows of recording the channel after a join into another channel (test/worker/channel-cost.test.ts).
@@ -355,12 +357,16 @@ function summarize(meters) {
 function project(s) {
   const doRequests1 = s.doFetches.max + s.wsIncoming.max;
   const doRequests20 = s.doFetches.max + s.wsIncoming.max / 20;
-  const durationUpper = s.doEvents.max * HIBERNATE_AFTER_S * DO_MEMORY_GB;
+  const duration = (s.doEvents.max * ACTIVE_MS_PER_EVENT * DO_MEMORY_GB) / 1000;
   const rows = [
     ['Worker requests (API + upgrades)', s.workerRequests.max, FREE.workerRequests],
     ['DO requests, messages 1:1', doRequests1, FREE.doRequests],
     ['DO requests, messages 20:1 (documented)', doRequests20, FREE.doRequests],
-    ['DO duration, upper model (GB-s)', durationUpper, FREE.doDurationGbS],
+    [
+      `DO duration, ${ACTIVE_MS_PER_EVENT} ms per event (GB-s, model)`,
+      duration,
+      FREE.doDurationGbS,
+    ],
     ['D1 rows read', s.d1RowsRead.max, FREE.d1RowsRead],
     ['D1 rows written', s.d1RowsWritten.max, FREE.d1RowsWritten],
     ['DO SQL rows read', s.doSqlRowsRead.max, FREE.doSqlRowsRead],
@@ -472,9 +478,13 @@ function renderDoc(r) {
   const bottleneck = (rows, filter) =>
     rows.filter(filter).reduce((a, b) => (b.players < a.players ? b : a));
   const ret = r.projection.returningPlayerDay;
-  const lower = bottleneck(ret, (x) => !x.name.includes('duration') && !x.name.includes('1:1'));
-  const strict = bottleneck(ret, (x) => !x.name.includes('duration'));
+  const lower = bottleneck(ret, (x) => !x.name.includes('1:1'));
+  const strict = bottleneck(ret, () => true);
   const duration = ret.find((x) => x.name.includes('duration'));
+  // What-if only (not the documented rule): every event billed for the 10 s before hibernation.
+  const whatIfGbS = n.doEvents.max * HIBERNATE_AFTER_S * DO_MEMORY_GB;
+  const whatIfPlayers = Math.floor((FREE.doDurationGbS * (1 - HEADROOM)) / whatIfGbS);
+  const echoP95 = n.localWallMs.emoteEcho.p95;
   const w = r.workload;
   const calls = Object.entries(n.apiCalls)
     .sort()
@@ -543,36 +553,62 @@ ${proj(r.projection.newPlayerDay)}
 
 ### Bottleneck
 
-- With the documented 20:1 message ratio, the first request limit reached is **${lower.name}**: about
+- With the documented 20:1 message ratio, the first limit reached is **${lower.name}**: about
   **${fmt(lower.players)} returning players a day** (model on measured counts).
 - If every incoming message counted as a full request (1:1), the bottleneck is **${strict.name}**:
   about **${fmt(strict.players)} players a day**.
-- **Durable Object duration is the open risk.** The upper model below allows about
-  **${fmt(duration.players)} players a day**; the documented rule suggests far more. Which one holds
-  is unverified until deploy.
+- Durable Object duration is not the bottleneck under the documented billing: about
+  **${fmt(duration.players)} players a day** at ${ACTIVE_MS_PER_EVENT} ms per event (model below,
+  unverified until deploy).
 
 ## Durable Object duration (model, unverified until deploy)
 
-Documented rules: "Duration is billed in wall-clock time as long as the Object is active and not
-eligible for hibernation", "Durable Objects that are idle and eligible for hibernation are not
-billed for duration", hibernation happens "after 10 seconds of inactivity", and duration is charged
-for "the 128 MB of memory your Durable Object is allocated". Free: 13,000 GB-s a day.
+Documented billing, from Cloudflare's
+[Durable Objects pricing](https://developers.cloudflare.com/durable-objects/platform/pricing/) and
+[lifecycle](https://developers.cloudflare.com/durable-objects/concepts/durable-object-lifecycle/)
+pages (read 2026-12-06):
 
-- **Upper model:** every event (upgrade, drop, emote, close) wakes the channel object and keeps it billed
-  for 10 s, and no two events share a wake-up: ${fmt(n.doEvents.max)} events × 10 s × 0.128 GB =
-  ${fmt(duration.perPlayer)} GB-s per player-day → ${fmt(duration.players)} players a day.
-- **Documented reading:** an object is billed only while it handles an event, because it is
-  "eligible for hibernation" right after. Local emote round trip (client → channel → client, which
-  includes the handler): median ${fmt(Math.round(n.localWallMs.emoteEcho.median * 10) / 10)} ms, p95
-  ${fmt(Math.round(n.localWallMs.emoteEcho.p95 * 10) / 10)} ms. Even at 50 ms per event:
-  ${fmt(n.doEvents.max)} × 0.05 s × 0.128 GB = ${fmt(Math.round(n.doEvents.max * 0.05 * 0.128 * 100) / 100)} GB-s per player-day,
-  so duration would not be the bottleneck.
-- **Busy channel ceiling:** a channel that is never idle for 10 s is billed all day: 86,400 s ×
-  0.128 GB = 11,059 GB-s, close to the whole free allowance. A few busy channels can use the
-  duration budget whatever the player count. Events in a shared channel overlap, so the upper
-  model counts each wake-up once per player and overstates a busy channel's per-player cost.
-- The channel object has no timers or alarms (\`test/unit/channel-source.test.ts\`), uses the
-  Hibernation API, and sends no keep-alive messages, so an idle channel can hibernate.
+- "Durable Objects are billed for compute duration (wall-clock time) while the Durable Object is
+  actively running"; "A Durable Object incurs duration charges when it is actively executing
+  JavaScript".
+- "Durable Objects that are idle and eligible for hibernation are not billed for duration" …
+  "even before the runtime has hibernated them."
+- Duration is charged for "the 128 MB of memory your Durable Object is allocated, regardless of
+  actual usage". Free plan: "13,000 GB-s / day".
+- Hibernation "can only occur if **all** of the conditions below are true": "No \`setTimeout\`/
+  \`setInterval\` scheduled callbacks are set", no unfinished \`waitUntil()\` work and "no outbound
+  connection remains open", "No WebSocket standard API is used", "No request/event is still being
+  processed".
+- Cloudflare's own WebSocket hibernation example bills only processing time: "it takes 10ms to
+  process a single message", so "each Durable Object will be actively executing JS for 1 second each
+  minute". The pages state no minimum billed time per wake-up.
+
+**Assumption: ${ACTIVE_MS_PER_EVENT} ms of billed time per event.** An event is anything the channel
+object handles: a join (upgrade), a drop from the old channel, an emote, a close. Derivation: in this
+run the local emote round trip (client → channel → client: the handler plus the loopback network and
+the test client) has a median of ${fmt(Math.round(n.localWallMs.emoteEcho.median * 10) / 10)} ms and a
+p95 of ${fmt(Math.round(echoP95 * 10) / 10)} ms. ${ACTIVE_MS_PER_EVENT} ms is about
+${fmt(Math.round((ACTIVE_MS_PER_EVENT / echoP95) * 10) / 10)}× that p95, to leave room for slower
+production hardware and for waking from hibernation (the object is created again and reads its
+socket attachments).
+
+- **Per returning player-day:** ${fmt(n.doEvents.max)} events × ${ACTIVE_MS_PER_EVENT / 1000} s × 0.128 GB =
+  ${fmt(duration.perPlayer)} GB-s → about ${fmt(duration.players)} players a day. A shared channel
+  costs the sum of its handlers' time, so this does not grow with the number of players in a
+  channel.
+- **What-if, not the documented rule:** if each event kept the object billed for the 10 s before
+  hibernation ("after 10 seconds of no incoming request or event"), the same events would cost
+  ${fmt(n.doEvents.max)} × 10 s × 0.128 GB = ${fmt(Math.round(whatIfGbS * 100) / 100)} GB-s per
+  player-day → about ${fmt(whatIfPlayers)} players a day. Earlier versions of this file used that as
+  an upper model; the pricing page says idle objects that are eligible for hibernation are not billed
+  in that window.
+- **What would break the model:** an object that is not eligible for hibernation is billed for as
+  long as it stays in memory. One channel kept in memory all day is 86,400 s × 0.128 GB = 11,059 GB-s,
+  most of the free allowance. The channel object has no timers or alarms, no \`waitUntil\`, no
+  outbound requests and uses only the Hibernation API (\`test/unit/channel-source.test.ts\` fails if
+  one is added), and it sends no keep-alive messages.
+- **Confirm after the first day online:** compare the Durable Objects duration metric in the
+  Cloudflare dashboard with ${fmt(duration.perPlayer)} GB-s per player-day.
 
 ## Failure paths and reconnects (measured, local; one each)
 
