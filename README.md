@@ -5,8 +5,8 @@ Workers. Your character hunts on its own, even with the tab closed; you come bac
 progress, change gear, buy from the shop and send emotes to the other players in your channel.
 Portuguese (default) and English.
 
-**Status:** runs locally and is ready to deploy, but is **not deployed**. Nothing has been created
-on a Cloudflare account yet.
+**Status:** deployed on Cloudflare Workers Free (workers.dev). The steps under "What you must
+create before deploying" set up a copy on a new account.
 
 ## How it works
 
@@ -42,7 +42,8 @@ including the browser flow (`npm run e2e`) and the budget bot (`npm run budget`)
 
 ## What you must create before deploying
 
-Everything below changes your Cloudflare account, so none of it has been done.
+Everything below changes a Cloudflare account. It has been done once, for the live game; a new
+account repeats every step.
 
 1. **A Cloudflare account** on the Workers Free plan, and sign in from this folder:
    `npx wrangler login`.
@@ -50,31 +51,32 @@ Everything below changes your Cloudflare account, so none of it has been done.
    ```sh
    npx wrangler d1 create portmmo
    ```
-   Copy the printed `database_id` into `wrangler.jsonc`, replacing
-   `00000000-0000-0000-0000-000000000000`. (`wrangler.dev.jsonc` keeps the placeholder; it only
-   uses the local database.) Then create the tables:
+   Copy the printed `database_id` into `wrangler.jsonc` (it holds the live game's database id; a
+   new account replaces it). `wrangler.dev.jsonc` keeps an all-zero placeholder; it only uses the
+   local database. Then create the tables:
    ```sh
    npx wrangler d1 migrations apply portmmo --remote
    ```
-3. **The session secret** `SESSION_KEYS`: a key id, a colon and at least 32 random characters.
-   Generate one and store it as a Worker secret (it is never in the repository):
-   ```sh
-   node -e "console.log('k1:' + require('node:crypto').randomBytes(32).toString('base64url'))"
-   npx wrangler secret put SESSION_KEYS
-   ```
-   Without it the API answers `503 not_configured` to everything except the health check.
-4. **Deploy and check:**
+3. **The session secret** `SESSION_KEYS`: a key id, a colon and 32 random bytes in base64url
+   (`k1:<base64url 32 bytes>`); with more than one key, space-separated, newest first. It is never
+   in the repository. Without it the API answers `503 not_configured` to everything except the
+   health check.
+4. **First deploy.** `wrangler.jsonc` lists `SESSION_KEYS` under `secrets.required`, so a deploy
+   without it fails, and `wrangler secret put` cannot target a Worker that does not exist yet. So the
+   first deploy uploads the secret from a temporary file outside the repository (`mktemp`, in the
+   system temp folder) and deletes the file in the same command, also when the deploy fails:
    ```sh
    npm run build
-   npx wrangler deploy
+   F="$(mktemp)"; node -e "console.log(JSON.stringify({ SESSION_KEYS: 'k1:' + require('node:crypto').randomBytes(32).toString('base64url') }))" > "$F"; npx wrangler deploy --secrets-file "$F"; rm -f "$F"
+   npx wrangler secret list
    curl https://portmmo.<your-subdomain>.workers.dev/api/health
    ```
-   Expected: `{"status":"ok","migration":"0004_flood_block.sql"}`. The first deploy also creates the
-   `ZoneChannel` Durable Object class (migration `v1`, SQLite-backed, as Workers Free requires).
+   Expected: `secret list` shows `SESSION_KEYS` with type `secret_text` (never its value), and the
+   health check answers `{"status":"ok","migration":"0004_flood_block.sql"}`. The first deploy also
+   creates the `ZoneChannel` Durable Object class (migration `v1`, SQLite-backed, as Workers Free
+   requires). Later deploys are `npm run build && npx wrangler deploy`; secrets stay as they are.
 5. **Check that clients cannot choose their own address.** The per-IP creation limit reads
-   `CF-Connecting-IP`. Locally a client-sent value passes through; Cloudflare's docs do not say
-   whether the edge replaces it on requests to a Worker. Send six creations with a different made-up
-   address each (this creates up to six characters):
+   `CF-Connecting-IP`. Send six creations, each with a different made-up address:
    ```sh
    SITE=https://portmmo.<your-subdomain>.workers.dev
    for i in 1 2 3 4 5 6; do
@@ -82,9 +84,15 @@ Everything below changes your Cloudflare account, so none of it has been done.
        -H "Content-Type: application/json" -H "CF-Connecting-IP: 203.0.113.$i" -d '{}' "$SITE/api/guest"
    done
    ```
-   Expected: `201 201 201 201 201 429`, because all six count as your real address. Six `201`s mean
-   the header is not replaced: then one client can create up to 1,000 characters a day (the daily
-   cap), so set a lower `GUEST_LIMIT_PER_DAY` and see "Limits against abuse" below.
+   - **Production:** `403 403 403 403 403 403`. Cloudflare answers `403` with the body
+     `error code: 1000` to any request that carries its own `CF-Connecting-IP`, before the Worker
+     runs. No character is created, and the per-IP limit cannot be faked with that header (measured
+     on the live game on 2026-12-06; Cloudflare's
+     [Error 1000](https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-1xxx-errors/error-1000/)
+     page lists this header as a cause).
+   - **Local** (`wrangler dev`, `SITE=http://127.0.0.1:8790`): `201 201 201 201 201 201`. The local
+     server passes the header through, so each made-up address counts as its own address. A local
+     run of this check says nothing about production.
 
 After the first day online, compare the dashboard's Workers, D1 and Durable Objects metrics with
 `docs/budget.md`, especially Durable Object duration, which can only be measured in production.
@@ -98,9 +106,10 @@ After the first day online, compare the dashboard's Workers, D1 and Durable Obje
 | `GUEST_LIMIT_PER_IP_HOUR` | `vars` in `wrangler.jsonc` | 5       | New characters per IP address per hour     |
 | `CHANNEL_CAP`             | `vars` in `wrangler.jsonc` | 40      | Players per channel before channel 2 opens |
 
-**Rotating the session key:** set `SESSION_KEYS` to `"k2:<new> k1:<old>"` (space-separated, newest
-first). New cookies are signed with `k2`; cookies signed with `k1` keep working and are re-signed
-on the next visit. Remove `k1` after 30 days; cookies still signed with it then stop working.
+**Rotating the session key:** the Worker exists by then, so run `npx wrangler secret put SESSION_KEYS`
+and enter `k2:<new> k1:<old>` (space-separated, newest first). New cookies are signed with `k2`;
+cookies signed with `k1` keep working and are re-signed on the next visit. After 30 days, put
+`k2:<new>` alone; cookies still signed with `k1` then stop working.
 
 ## Limits against abuse
 
