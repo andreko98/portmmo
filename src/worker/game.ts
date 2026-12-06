@@ -1,5 +1,6 @@
 // Game rules on a character row. Pure functions: the caller reads the row, applies one of these and
 // saves it with Db.saveCharacter (conditional on rev, so concurrent requests cannot both apply).
+import type { ClaimSummary, GameState } from '../shared/api';
 import { PALETTE } from '../shared/content';
 import {
   CLAIM_COOLDOWN_MS,
@@ -73,17 +74,6 @@ export function cooldownLeft(row: CharacterRow, now: number): number {
   return Math.max(0, row.last_claim_at + CLAIM_COOLDOWN_MS - now);
 }
 
-export interface ClaimSummary {
-  elapsedMs: number;
-  usedMs: number;
-  capped: boolean;
-  kills: number;
-  xp: number;
-  gold: number;
-  levels: number;
-  drops: Record<string, number>;
-}
-
 /** Pays the window [window_start, now) and starts the next one. Call only when cooldownLeft is 0. */
 export function settle(row: CharacterRow, now: number): { row: CharacterRow; claim: ClaimSummary } {
   const p = progressOf(row, now);
@@ -129,7 +119,7 @@ export function settleBeforeChange(
   return { row: { ...row, window_start: now }, claim: null };
 }
 
-export function publicState(row: CharacterRow, now: number) {
+export function publicState(row: CharacterRow, now: number): GameState {
   const p = progressOf(row, now);
   const look = row.look.split(',').map(Number);
   return {
@@ -156,5 +146,3 @@ export function publicState(row: CharacterRow, now: number) {
     },
   };
 }
-
-export type PublicState = ReturnType<typeof publicState>;

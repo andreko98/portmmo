@@ -5,6 +5,7 @@
 // Storage: the emote path never touches storage. The only write is on disconnect, and only when the
 // player sent an emote less than 3 s before leaving, so that reconnecting cannot skip the rate limit.
 import { DurableObject } from 'cloudflare:workers';
+import type { PublicPlayer } from '../shared/api';
 import { EMOTES } from '../shared/content';
 import type { PlayerInfo } from './lobby';
 
@@ -25,15 +26,6 @@ interface Attachment {
   pid: string;
   player: PlayerInfo;
   lastEmoteAt: number;
-}
-
-export interface PublicPlayer {
-  pid: string;
-  name: string;
-  look: number[];
-  level: number;
-  weapon: string | null;
-  armor: string | null;
 }
 
 function attachment(ws: WebSocket): Attachment | null {

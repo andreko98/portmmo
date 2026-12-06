@@ -1,2 +1,396 @@
-const app = document.querySelector<HTMLElement>('#app');
-if (app) app.dataset['ready'] = 'true';
+// PortMMO client: start screen, game panel and the channel connection. The client only sends
+// choices (play, zone, claim, equip, buy, emote id); every number shown comes from the server, except
+// the "since your last claim" estimate, which uses the same formula and is replaced by the claim.
+import type {
+  ActionResponse,
+  GameState,
+  PublicPlayer,
+  ServerMessage,
+  StateResponse,
+} from '../shared/api';
+import { EMOTES, ITEMS, ZONE_IDS, type EmoteId } from '../shared/content';
+import { computeProgress } from '../shared/progress';
+import { api, ApiError } from './api';
+import { EMOJI, emoteText, STRINGS, type Lang, type Strings } from './i18n';
+import { Scene } from './scene';
+
+const EMOTE_LOCK_MS = 3000;
+const params = new URLSearchParams(location.search);
+const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+
+function stored(key: string): string | null {
+  try {
+    return localStorage.getItem(`portmmo:${key}`);
+  } catch {
+    return null;
+  }
+}
+
+function store(key: string, value: string): void {
+  try {
+    localStorage.setItem(`portmmo:${key}`, value);
+  } catch {
+    // storage blocked: the cookie still keeps the character
+  }
+}
+
+const requested = params.get('lang');
+let lang: Lang =
+  requested === 'en' || requested === 'pt' ? requested : stored('lang') === 'en' ? 'en' : 'pt';
+let s: Strings = STRINGS[lang];
+let state: GameState | null = null;
+let stateAt = 0;
+let clockOffset = 0;
+let channel: { n: number; players: Map<string, PublicPlayer>; you: string } | null = null;
+let socket: WebSocket | null = null;
+let socketZone = '';
+let retry = 0;
+let emoteLockedUntil = 0;
+let scene: Scene | null = null;
+
+// ---------------------------------------------------------------- rendering
+
+function text(id: string, value: string): void {
+  $(id).textContent = value;
+}
+
+function button(label: string, onClick: () => void, extra: Partial<HTMLButtonElement> = {}) {
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.className = 'button';
+  b.textContent = label;
+  Object.assign(b, extra);
+  b.addEventListener('click', onClick);
+  return b;
+}
+
+function renderStatic(): void {
+  document.documentElement.lang = s.htmlLang;
+  for (const el of document.querySelectorAll<HTMLElement>('[data-t]')) {
+    const value = s[el.dataset['t'] as keyof Strings];
+    if (typeof value === 'string') el.textContent = value;
+  }
+  for (const el of document.querySelectorAll<HTMLElement>('[data-lang-toggle]')) {
+    el.textContent = s.switchLang;
+    el.setAttribute('aria-label', s.switchLangLabel);
+  }
+  const name = stored('name');
+  text('play', name ? s.continueAs(name) : s.play);
+  text('char-title', s.character);
+  text('zone-title', s.zone);
+  text('progress-title', s.progress);
+  text('gear-title', s.equipment);
+  text('bag-title', s.bag);
+  text('shop-title', s.shop);
+  text('emotes-title', s.emotes);
+  text('players-title', s.playersHere);
+  text('dev-title', s.devClock);
+  text('advance', s.advance);
+  renderEmoteBar();
+  if (state) renderGame();
+}
+
+function renderGame(): void {
+  if (!state) return;
+  const st = state;
+  text('who', `${st.name} · ${s.level} ${st.level}`);
+  text('scene-title', s.zones[st.zone] ?? st.zone);
+  const stats = $('stats');
+  stats.replaceChildren();
+  for (const [label, value] of [
+    [s.level, String(st.level)],
+    [s.xp, `${st.xp} / ${st.xpToNext}`],
+    [s.gold, String(st.gold)],
+    [s.atk, String(st.stats.atk)],
+    [s.def, String(st.stats.def)],
+  ] as const) {
+    const dt = document.createElement('dt');
+    dt.textContent = label;
+    const dd = document.createElement('dd');
+    dd.textContent = value;
+    dd.dataset['stat'] = label;
+    stats.append(dt, dd);
+  }
+  const bar = $<HTMLProgressElement>('xp-bar');
+  bar.max = st.xpToNext;
+  bar.value = st.xp;
+  bar.setAttribute('aria-label', `${s.xp} ${st.xp} / ${st.xpToNext}`);
+
+  const zones = $('zones');
+  zones.replaceChildren(
+    ...ZONE_IDS.map((zone) =>
+      button(`${s.zones[zone] ?? zone} (${s.zoneHint[zone] ?? ''})`, () => void changeZone(zone), {
+        ariaPressed: String(zone === st.zone),
+      }),
+    ),
+  );
+
+  const itemName = (id: string | null) => (id ? (s.items[id] ?? id) : s.nothing);
+  text('gear', `${s.weapon}: ${itemName(st.weapon)} · ${s.armor}: ${itemName(st.armor)}`);
+  const bag = $('bag');
+  const owned = Object.entries(st.inventory).filter(([, count]) => count > 0);
+  bag.replaceChildren(
+    ...(owned.length === 0
+      ? [Object.assign(document.createElement('li'), { textContent: s.bagEmpty })]
+      : owned.map(([id, count]) => {
+          const li = document.createElement('li');
+          const label = document.createElement('span');
+          const item = ITEMS[id];
+          const bonus = item
+            ? [item.atk && `+${item.atk} ${s.atk}`, item.def && `+${item.def} ${s.def}`]
+            : [];
+          label.textContent = `${itemName(id)} ×${count} (${bonus.filter(Boolean).join(', ')})`;
+          const slot = item?.slot;
+          const equipped = slot !== undefined && st[slot] === id;
+          li.append(
+            label,
+            button(equipped ? s.unequip : s.equip, () => {
+              if (slot) void equip(slot, equipped ? null : id);
+            }),
+          );
+          return li;
+        })),
+  );
+  renderPending();
+}
+
+function renderPending(): void {
+  if (!state) return;
+  const now = Date.now() + clockOffset;
+  if (state.zone === 'town') {
+    text('pending', s.pendingTown);
+  } else {
+    const p = computeProgress({
+      level: state.level,
+      xp: state.xp,
+      zone: state.zone,
+      weapon: state.weapon,
+      armor: state.armor,
+      seed: 0,
+      windowStart: state.windowStart,
+      now,
+    });
+    const minutes = Math.floor(Math.min(p.elapsedMs, 12 * 3_600_000) / 60_000);
+    text(
+      'pending',
+      s.pending(minutes, p.kills, p.xpGained, p.goldGained) + (p.capped ? ` ${s.capped}` : ''),
+    );
+  }
+  const wait = Math.ceil(Math.max(0, state.cooldownMs - (Date.now() - stateAt)) / 1000);
+  text('claim', wait > 0 ? s.wait(wait) : s.claim);
+}
+
+function renderChannel(): void {
+  if (!channel) return;
+  text('channel', s.channel(channel.n, channel.players.size));
+  const list = $('players');
+  list.replaceChildren(
+    ...[...channel.players.values()].map((p) =>
+      Object.assign(document.createElement('li'), {
+        textContent: `${p.name} · ${s.level} ${p.level}`,
+      }),
+    ),
+  );
+}
+
+function renderEmoteBar(): void {
+  const locked = Date.now() < emoteLockedUntil;
+  $('emote-bar').replaceChildren(
+    ...EMOTES.map((id) =>
+      button(EMOJI[id] ?? s.emoteNames[id], () => sendEmote(id), {
+        ariaLabel: s.emoteNames[id],
+        title: s.emoteNames[id],
+        ...(locked ? { ariaDisabled: 'true' } : {}),
+      }),
+    ),
+  );
+}
+
+function status(message: string): void {
+  text('status', message);
+}
+
+function setState(next: GameState): void {
+  state = next;
+  stateAt = Date.now();
+  clockOffset = next.serverNow - Date.now();
+  store('name', next.name);
+  renderGame();
+}
+
+function errorText(error: unknown): string {
+  const code = error instanceof ApiError ? error.code : 'generic';
+  return s.errors[code] ?? s.errors['generic']!;
+}
+
+// ---------------------------------------------------------------- actions
+
+async function play(): Promise<void> {
+  const errorBox = $('start-error');
+  errorBox.hidden = true;
+  try {
+    const { state: next } = await api<StateResponse>('/api/guest', {});
+    $('start').hidden = true;
+    $('game').hidden = false;
+    scene ??= new Scene($<HTMLCanvasElement>('canvas'));
+    scene.setZone(next.zone);
+    scene.start();
+    setState(next);
+    connect();
+    void setUpDevClock();
+  } catch (error) {
+    errorBox.textContent = errorText(error);
+    errorBox.hidden = false;
+  }
+}
+
+function describeClaim(response: ActionResponse): string {
+  const c = response.claim;
+  if (!c) return '';
+  const parts = [s.claimed(c.kills, c.xp, c.gold)];
+  if (c.levels > 0) parts.push(s.levelUp(response.state.level));
+  const drops = Object.entries(c.drops).map(([id, n]) => `${s.items[id] ?? id} ×${n}`);
+  if (drops.length) parts.push(s.found(drops.join(', ')));
+  return parts.join(' ');
+}
+
+async function claim(): Promise<void> {
+  try {
+    const response = await api<ActionResponse>('/api/claim', {});
+    setState(response.state);
+    status(describeClaim(response));
+  } catch (error) {
+    if (error instanceof ApiError && error.code === 'cooldown') {
+      const body = error.body as { retryAfterMs: number; state: GameState };
+      setState(body.state);
+      status(s.cooldown(Math.ceil(body.retryAfterMs / 1000)));
+    } else {
+      status(errorText(error));
+    }
+  }
+}
+
+async function changeZone(zone: string): Promise<void> {
+  try {
+    const response = await api<ActionResponse>('/api/zone', { zone });
+    setState(response.state);
+    status(describeClaim(response));
+    if (response.state.zone !== socketZone) connect();
+  } catch (error) {
+    status(errorText(error));
+  }
+}
+
+async function equip(slot: 'weapon' | 'armor', item: string | null): Promise<void> {
+  try {
+    const response = await api<ActionResponse>('/api/equip', { slot, item });
+    setState(response.state);
+    status(describeClaim(response));
+  } catch (error) {
+    status(errorText(error));
+  }
+}
+
+function sendEmote(id: EmoteId): void {
+  if (Date.now() < emoteLockedUntil || socket?.readyState !== WebSocket.OPEN) return;
+  socket.send(JSON.stringify({ t: 'emote', id }));
+  emoteLockedUntil = Date.now() + EMOTE_LOCK_MS;
+  renderEmoteBar();
+  window.setTimeout(renderEmoteBar, EMOTE_LOCK_MS + 50);
+}
+
+// ---------------------------------------------------------------- channel connection
+
+function connect(): void {
+  if (!state) return;
+  if (socket) {
+    socket.onclose = null;
+    socket.close(1000, 'moving');
+  }
+  socketZone = state.zone;
+  text('channel', s.connecting);
+  const ws = new WebSocket(
+    `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/ws`,
+  );
+  socket = ws;
+  ws.onmessage = (event) => onMessage(JSON.parse(String(event.data)) as ServerMessage);
+  ws.onclose = (event) => {
+    if (socket !== ws) return;
+    socket = null;
+    if (event.code === 4001) {
+      text('channel', s.replaced);
+      return;
+    }
+    text('channel', s.reconnecting);
+    const delay = Math.min(30_000, 1000 * 2 ** retry++);
+    window.setTimeout(() => {
+      if (!socket) connect();
+    }, delay);
+  };
+}
+
+function onMessage(message: ServerMessage): void {
+  switch (message.t) {
+    case 'welcome':
+      retry = 0;
+      channel = {
+        n: message.ch,
+        you: message.you,
+        players: new Map(message.players.map((p) => [p.pid, p])),
+      };
+      scene?.setZone(message.zone);
+      scene?.setPlayers(message.players, message.you);
+      break;
+    case 'join':
+      channel?.players.set(message.p.pid, message.p);
+      scene?.add(message.p);
+      break;
+    case 'leave':
+      channel?.players.delete(message.pid);
+      scene?.remove(message.pid);
+      break;
+    case 'emote':
+      if ((EMOTES as readonly string[]).includes(message.id)) {
+        scene?.emote(message.from, emoteText(message.id as EmoteId, s));
+      }
+      break;
+    case 'error':
+      status(s.errors[message.code] ?? s.errors['generic']!);
+      break;
+  }
+  renderChannel();
+}
+
+// ---------------------------------------------------------------- dev clock (local only)
+
+async function setUpDevClock(): Promise<void> {
+  if (params.get('dev') !== '1') return;
+  try {
+    await api('/api/dev/clock');
+    $('dev').hidden = false;
+  } catch {
+    // production: the route does not exist
+  }
+}
+
+async function advance(): Promise<void> {
+  await api('/api/dev/clock', { advanceMs: 2 * 3_600_000 });
+  setState((await api<StateResponse>('/api/me')).state);
+}
+
+// ---------------------------------------------------------------- start
+
+$('play').addEventListener('click', () => void play());
+$('claim').addEventListener('click', () => void claim());
+$('advance').addEventListener('click', () => void advance());
+for (const el of document.querySelectorAll('[data-lang-toggle]')) {
+  el.addEventListener('click', () => {
+    lang = lang === 'pt' ? 'en' : 'pt';
+    s = STRINGS[lang];
+    store('lang', lang);
+    renderStatic();
+    renderChannel();
+  });
+}
+window.setInterval(renderPending, 1000);
+renderStatic();
