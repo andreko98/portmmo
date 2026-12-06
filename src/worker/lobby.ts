@@ -3,7 +3,7 @@
 // over-fill a channel. It records the admitting channel on the character (D1, only when it changes)
 // so that a zone change can remove the character from it. It stays out of the message path: after
 // the 101 answer the socket belongs to the channel.
-import { fail } from './http';
+import { fail, json } from './http';
 import type { CharacterRow, Db } from './db';
 
 export const MAX_CHANNELS = 50;
@@ -28,6 +28,13 @@ export async function joinChannel(
   const usage = db.usage;
   if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
     return fail(426, 'upgrade_required');
+  }
+  // A character whose socket flooded a channel is refused here, without calling any channel.
+  const blockedMs = row.blocked_until - Date.now();
+  if (blockedMs > 0) {
+    return json({ error: 'blocked', retryAfterMs: blockedMs }, 429, {
+      'Retry-After': String(Math.ceil(blockedMs / 1000)),
+    });
   }
   const player: PlayerInfo = {
     guestId: row.id,

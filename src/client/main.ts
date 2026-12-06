@@ -386,6 +386,10 @@ function connect(): void {
       text('channel', s.replaced);
       return;
     }
+    if (event.code === 4003) {
+      text('channel', s.flooded); // too many messages: the server refuses joins for 5 min
+      return;
+    }
     text('channel', s.reconnecting);
     const delay = Math.min(30_000, 1000 * 2 ** retry++);
     window.setTimeout(() => {

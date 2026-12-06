@@ -47,6 +47,7 @@ export function newCharacter(id: string, now: number): CharacterRow {
     created_at: now,
     channel: null,
     change_tat: 0,
+    blocked_until: 0,
   };
 }
 

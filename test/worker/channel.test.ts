@@ -2,7 +2,7 @@
 import { evictDurableObject, runInDurableObject } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { afterEach, describe, expect, it } from 'vitest';
-import { prod } from './helpers';
+import { prod, TestClock } from './helpers';
 import { channel, closeAll, connect, join, openSockets, sleep, type Player } from './ws';
 
 afterEach(closeAll);
@@ -314,5 +314,111 @@ describe('old channel failing during a zone change', () => {
     } finally {
       await restore();
     }
+  });
+});
+
+// Message flood (fix round 2, G1): after a short burst over the 1-per-3 s rate the channel closes the
+// socket with 4003, and the character cannot join any channel for a while (D1 blocked_until).
+describe('message flood', () => {
+  const guestId = (p: Player) => p.cookie.split('.')[2]!;
+  const blockedUntil = async (p: Player) =>
+    (await env.DB.prepare('SELECT blocked_until AS t FROM characters WHERE id = ?')
+      .bind(guestId(p))
+      .first<{ t: number }>())!.t;
+  const until = async (condition: () => boolean) => {
+    for (let i = 0; i < 40 && !condition(); i++) await sleep(50);
+    return condition();
+  };
+
+  it('closes a flooding socket with 4003 after the burst; the others see it leave', async () => {
+    const a = await join('meadow');
+    const b = await join('meadow');
+    const started = Date.now();
+    for (let i = 0; i < 50; i++) a.client.send({ t: 'emote', id: 'wave' });
+    expect(await until(() => a.client.closed)).toBe(true);
+    expect(a.client.closeCode).toBe(4003);
+    expect(await b.client.next((m) => m.t === 'leave')).toEqual({ t: 'leave', pid: a.welcome.you });
+    // Answered before the cut: 1 accepted emote + 5 refused (a burst of 6 messages).
+    expect(a.client.of('emote').length + a.client.of('error').length).toBe(6);
+    expect(b.client.of('emote').filter((m) => m['from'] === a.welcome.you)).toHaveLength(1);
+    const until5min = (await blockedUntil(a)) - started;
+    expect(until5min).toBeGreaterThanOrEqual(5 * 60_000);
+    expect(until5min).toBeLessThan(5 * 60_000 + 5_000);
+  });
+
+  it('the block holds across reconnects and zone changes and costs no channel request', async () => {
+    const a = await join('meadow');
+    for (let i = 0; i < 50; i++) a.client.send({ t: 'emote', id: 'wave' });
+    expect(await until(() => a.client.closeCode === 4003)).toBe(true);
+    await expect(connect(a.cookie, a.name)).rejects.toThrow(/ws: 429 .*"error":"blocked"/);
+    expect((await prod('/api/zone', { cookie: a.cookie, body: { zone: 'town' } })).status).toBe(
+      200,
+    );
+    const clock = new TestClock();
+    const refused = await clock.fetch('/api/ws', {
+      cookie: a.cookie,
+      headers: { Upgrade: 'websocket' },
+    });
+    expect(refused.status).toBe(429);
+    expect(Number(refused.headers.get('Retry-After'))).toBeGreaterThan(290);
+    expect(JSON.parse(refused.headers.get('x-portmmo-usage')!)).toMatchObject({
+      d1RowsWritten: 0,
+      doRequests: 0,
+    });
+    await env.DB.prepare('UPDATE characters SET blocked_until = 0 WHERE id = ?')
+      .bind(guestId(a))
+      .run(); // the block has run out
+    expect((await connect(a.cookie, a.name)).welcome).toMatchObject({ zone: 'town' });
+  });
+
+  /** Counts the channel handler's calls while `run` floods it (prototype patch, test only). */
+  const countHandled = async (zone: string, n: number, run: () => Promise<void>) => {
+    let handled = 0;
+    type Proto = { webSocketMessage: (...args: unknown[]) => unknown; restore?: () => void };
+    await runInDurableObject(channel(zone, n), (instance) => {
+      const proto = Object.getPrototypeOf(instance) as Proto;
+      const original = proto.webSocketMessage;
+      proto.webSocketMessage = function (this: unknown, ...args: unknown[]) {
+        handled++;
+        return original.apply(this, args);
+      };
+      proto.restore = () => (proto.webSocketMessage = original);
+    });
+    try {
+      await run();
+      await sleep(500);
+    } finally {
+      await runInDurableObject(channel(zone, n), (instance) =>
+        (Object.getPrototypeOf(instance) as Proto).restore!(),
+      );
+    }
+    return handled;
+  };
+
+  it('after the cut nothing is answered or broadcast; messages queued before it still arrive', async () => {
+    const a = await join('meadow');
+    const b = await join('meadow');
+    const handled = await countHandled('meadow', a.welcome.ch, async () => {
+      for (let i = 0; i < 3000; i++) a.client.send({ t: 'emote', id: 'wave' });
+      expect(await until(() => a.client.closed)).toBe(true);
+    });
+    console.log(`flood-queued ${JSON.stringify({ sent: 3000, handled })}`);
+    expect(a.client.of('emote').length + a.client.of('error').length).toBe(6);
+    expect(b.client.of('emote')).toHaveLength(1);
+  });
+
+  it('a sender that keeps sending one message at a time is cut off after the burst', async () => {
+    const a = await join('meadow');
+    let sent = 0;
+    const handled = await countHandled('meadow', a.welcome.ch, async () => {
+      while (!a.client.closed && sent < 3000) {
+        a.client.send({ t: 'emote', id: 'wave' });
+        sent++;
+        await sleep(1);
+      }
+    });
+    console.log(`flood-paced ${JSON.stringify({ sent, handled })}`);
+    expect(a.client.closeCode).toBe(4003);
+    expect(sent).toBeLessThan(30);
   });
 });

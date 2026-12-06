@@ -27,6 +27,8 @@ export interface CharacterRow {
   channel: string | null;
   /** Change budget state (ms): see changeBudget in app.ts. */
   change_tat: number;
+  /** No channel admits the character before this time (ms); set when a socket floods a channel. */
+  blocked_until: number;
 }
 
 export class Db {

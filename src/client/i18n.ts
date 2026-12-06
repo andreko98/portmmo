@@ -58,6 +58,7 @@ const pt = {
   connecting: 'Conectando…',
   reconnecting: 'Sem conexão com o canal. Tentando de novo…',
   replaced: 'O jogo foi aberto em outra aba.',
+  flooded: 'Desconectado do canal: mensagens demais. Recarregue a página em 5 minutos.',
   devClock: 'Relógio de teste (só local)',
   advance: 'Avançar 2 h',
   errors: {
@@ -147,6 +148,7 @@ const en: Strings = {
   connecting: 'Connecting…',
   reconnecting: 'Lost the channel connection. Retrying…',
   replaced: 'The game was opened in another tab.',
+  flooded: 'Disconnected from the channel: too many messages. Reload the page in 5 minutes.',
   devClock: 'Test clock (local only)',
   advance: 'Advance 2 h',
   errors: {

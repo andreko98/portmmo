@@ -4,12 +4,18 @@
 //
 // Storage: the emote path never touches storage. The only write is on disconnect, and only when the
 // player sent an emote less than 3 s before leaving, so that reconnecting cannot skip the rate limit.
+// A socket that sends more than a short burst over the rate is closed (4003), and the character's
+// blocked_until is written to D1 once, so the lobby refuses its joins without calling any channel.
 import { DurableObject } from 'cloudflare:workers';
 import type { PublicPlayer } from '../shared/api';
 import { EMOTES } from '../shared/content';
 import type { PlayerInfo } from './lobby';
 
 export const EMOTE_COOLDOWN_MS = 3000;
+/** Messages a socket may send at once before the 1-per-3 s rate applies; one more closes it. */
+export const MESSAGE_BURST = 6;
+/** How long a character whose socket flooded a channel cannot join any channel. */
+export const FLOOD_BLOCK_MS = 5 * 60_000;
 
 /** The only SQL this object runs (exported so the budget test measures the same statements). */
 export const RECENT_EMOTE_SQL = {
@@ -26,7 +32,9 @@ interface Attachment {
   pid: string;
   player: PlayerInfo;
   lastEmoteAt: number;
-  /** Set when the server removed the socket (drop); its later close event changes nothing. */
+  /** Message budget state (ms, generic cell rate algorithm): every message counts, valid or not. */
+  msgTat?: number;
+  /** Set when the server removed the socket (drop, flood); its later events change nothing. */
   gone?: boolean;
 }
 
@@ -112,9 +120,14 @@ export class ZoneChannel extends DurableObject<Env> {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  override webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void {
-    const a = attachment(ws);
-    if (!a) return;
+  override webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void | Promise<void> {
+    const found = attachment(ws);
+    if (!found || found.gone) return;
+    const now = Date.now();
+    const msgTat = Math.max(found.msgTat ?? 0, now) + EMOTE_COOLDOWN_MS;
+    if (msgTat - now > MESSAGE_BURST * EMOTE_COOLDOWN_MS) return this.cutOff(ws, found, now);
+    const a = { ...found, msgTat };
+    ws.serializeAttachment(a);
     if (typeof message !== 'string' || message.length > MAX_MESSAGE_LENGTH) {
       return this.reject(ws, 'bad_message');
     }
@@ -131,7 +144,6 @@ export class ZoneChannel extends DurableObject<Env> {
     if (t !== 'emote' || typeof id !== 'string' || !EMOTE_IDS.has(id) || Object.keys(rest).length) {
       return this.reject(ws, 'bad_emote');
     }
-    const now = Date.now();
     const wait = a.lastEmoteAt + EMOTE_COOLDOWN_MS - now;
     if (wait > 0) return this.reject(ws, 'rate_limited', { retryAfterMs: wait });
     ws.serializeAttachment({ ...a, lastEmoteAt: now });
@@ -166,6 +178,20 @@ export class ZoneChannel extends DurableObject<Env> {
       ws.close(4002, 'moved');
     }
     return lastEmoteAt;
+  }
+
+  /** Closes a socket that sent more than the burst allows; the character is blocked everywhere. */
+  private async cutOff(ws: WebSocket, a: Attachment, now: number): Promise<void> {
+    this.leave(ws);
+    ws.serializeAttachment({ ...a, gone: true });
+    ws.close(4003, 'too_many_messages');
+    try {
+      await this.env.DB.prepare('UPDATE characters SET blocked_until = ? WHERE id = ?')
+        .bind(now + FLOOD_BLOCK_MS, a.player.guestId)
+        .run();
+    } catch (error) {
+      console.error('could not record the flood block', error);
+    }
   }
 
   private leave(ws: WebSocket): void {
