@@ -620,3 +620,113 @@ describe('message flood', () => {
     );
   });
 });
+
+// P3: what others see of a character's gear comes only from the server. After an equip is saved,
+// the Worker tells the character's channel (1 Durable Object request), which updates the player and
+// broadcasts a look event; a later join shows the same. A look sent by a client changes nothing.
+describe('gear on the character', () => {
+  type Usage = { d1RowsRead: number; d1RowsWritten: number; doRequests: number };
+  type Shown = {
+    pid: string;
+    name: string;
+    level: number;
+    weapon: string | null;
+    armor: string | null;
+  };
+  const give = (p: { cookie: string }, inventory: Record<string, number>) =>
+    env.DB.prepare('UPDATE characters SET inventory = ? WHERE id = ?')
+      .bind(JSON.stringify(inventory), p.cookie.split('.')[2])
+      .run();
+  const equip = async (p: { cookie: string }, slot: string, item: string | null) => {
+    const response = await new TestClock().fetch('/api/equip', {
+      cookie: p.cookie,
+      body: { slot, item },
+    });
+    expect(response.status).toBe(200);
+    return JSON.parse(response.headers.get('x-portmmo-usage')!) as Usage;
+  };
+  const shown = (p: Player, pid: string) =>
+    (p.welcome.players as Shown[]).find((x) => x.pid === pid);
+  const looks = (p: Player) => p.client.of('look').map((m) => m['p'] as Shown);
+
+  it('equip and unequip: everyone in the channel gets the server look, for 1 DO request and 1 row', async () => {
+    const a = await join();
+    const b = await join();
+    expect(b.welcome.ch).toBe(a.welcome.ch);
+    await give(a, { oak_club: 1, quilted_vest: 1 });
+
+    const equipped = await equip(a, 'weapon', 'oak_club');
+    expect(await b.client.next((m) => m.t === 'look')).toEqual({
+      t: 'look',
+      p: {
+        pid: a.welcome.you,
+        name: a.name,
+        look: expect.any(Array),
+        level: 1,
+        weapon: 'oak_club',
+        armor: null,
+      },
+    });
+    await a.client.next((m) => m.t === 'look'); // the own client gets it too (other tabs, same view)
+    expect({ doRequests: equipped.doRequests, d1RowsWritten: equipped.d1RowsWritten }).toEqual({
+      doRequests: 1,
+      d1RowsWritten: 1,
+    });
+
+    await equip(a, 'armor', 'quilted_vest');
+    await equip(a, 'weapon', null);
+    await b.client.next((m) => m.t === 'look' && looks(b).length === 3);
+    expect(looks(b).map(({ weapon, armor }) => [weapon, armor])).toEqual([
+      ['oak_club', null],
+      ['oak_club', 'quilted_vest'],
+      [null, 'quilted_vest'],
+    ]);
+    expect(a.client.of('look')).toHaveLength(3);
+  });
+
+  it('a player who joins later sees the current gear, also when the change came after an eviction', async () => {
+    const a = await join();
+    await give(a, { oak_club: 1, quilted_vest: 1 });
+    await equip(a, 'weapon', 'oak_club');
+    await evictDurableObject(channel('meadow', a.welcome.ch)); // attachments survive, memory does not
+    await equip(a, 'armor', 'quilted_vest');
+    const b = await join();
+    expect(b.welcome.ch).toBe(a.welcome.ch);
+    expect(shown(b, a.welcome.you)).toMatchObject({ weapon: 'oak_club', armor: 'quilted_vest' });
+  });
+
+  it('a look sent by a client is rejected and changes nothing for anyone', async () => {
+    const a = await join();
+    const b = await join();
+    const forged: [unknown, string][] = [
+      [{ t: 'look', weapon: 'mole_claw' }, 'bad_emote'],
+      [{ t: 'look', p: { weapon: 'mole_claw' } }, 'bad_emote'],
+      [{ t: 'emote', id: 'wave', armor: 'ashweave_coat' }, 'bad_emote'],
+      [
+        { t: 'look', p: { pid: a.welcome.you, weapon: 'mole_claw', armor: 'ashweave_coat' } },
+        'bad_message',
+      ],
+    ];
+    for (const [message, code] of forged) {
+      const before = a.client.of('error').length;
+      a.client.send(message);
+      await a.client.next((m) => m.t === 'error' && a.client.of('error').length > before);
+      expect(a.client.of('error').at(-1), JSON.stringify(message)).toMatchObject({ code });
+    }
+    await sleep(100);
+    expect(b.client.of('look')).toEqual([]);
+    b.client.close();
+    await a.client.next((m) => m.t === 'leave');
+    const c = await join();
+    expect(shown(c, a.welcome.you)).toMatchObject({ weapon: null, armor: null });
+  });
+
+  it('an equip without a channel connection costs no Durable Object request', async () => {
+    const { cookie } = await newGuest();
+    await give({ cookie }, { oak_club: 1 });
+    expect(await equip({ cookie }, 'weapon', 'oak_club')).toMatchObject({
+      doRequests: 0,
+      d1RowsWritten: 1,
+    });
+  });
+});

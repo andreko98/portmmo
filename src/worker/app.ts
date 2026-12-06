@@ -316,5 +316,26 @@ async function equip(c: Context, row: CharacterRow): Promise<Response> {
   const next = changeBudget({ ...settled.row, [slot]: item }, now);
   if (next instanceof Response) return next;
   if (!(await c.db.saveCharacter(next))) return fail(409, 'conflict');
+  await showGear(c, next);
   return json({ claim: settled.claim, state: publicState(next, now) });
+}
+
+/**
+ * Shows a saved gear change to the character's channel (1 Durable Object request; none without a
+ * channel), with the saved row's values. Cosmetic: if it fails, the change stands and the next join
+ * shows it.
+ */
+async function showGear(c: Context, row: CharacterRow): Promise<void> {
+  if (!row.channel) return;
+  c.db.usage.doRequests += 1;
+  try {
+    const { level, weapon, armor } = row;
+    await c.env.CHANNEL.get(c.env.CHANNEL.idFromName(row.channel)).updatePlayer(row.id, {
+      level,
+      weapon,
+      armor,
+    });
+  } catch (error) {
+    console.error('could not show the new gear in the channel', error);
+  }
 }

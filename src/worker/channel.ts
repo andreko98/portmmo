@@ -193,6 +193,20 @@ export class ZoneChannel extends DurableObject<Env> {
     return lastEmoteAt;
   }
 
+  /**
+   * The Worker saved a gear change (P3): updates the character's sockets, so later joins show the new
+   * look, and tells everyone here. Values come from the saved D1 row; a client cannot call this, and
+   * webSocketMessage accepts emotes only, so no client can set its own look.
+   */
+  updatePlayer(guestId: string, gear: Pick<PlayerInfo, 'level' | 'weapon' | 'armor'>): void {
+    for (const { ws, a } of this.members()) {
+      if (a.player.guestId !== guestId || a.gone) continue;
+      const next: Attachment = { ...a, player: { ...a.player, ...gear } };
+      ws.serializeAttachment(next);
+      this.broadcast({ t: 'look', p: publicPlayer(next) });
+    }
+  }
+
   /** Closes a socket that sent more than the burst allows; the character is blocked everywhere. */
   private async cutOff(ws: WebSocket, a: Attachment, now: number): Promise<void> {
     this.leave(ws);

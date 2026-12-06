@@ -55,5 +55,7 @@ export type ServerMessage =
   | { t: 'welcome'; zone: string; ch: number; you: string; players: PublicPlayer[] }
   | { t: 'join'; p: PublicPlayer }
   | { t: 'leave'; pid: string }
+  /** A player's gear (or level) changed; sent only by the server, after the equip was saved. */
+  | { t: 'look'; p: PublicPlayer }
   | { t: 'emote'; from: string; id: string }
   | { t: 'error'; code: string; retryAfterMs?: number };
