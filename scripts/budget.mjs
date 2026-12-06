@@ -658,6 +658,13 @@ Not measured by the bot (from code and tests):
   nothing when the bucket is full. The IP bucket is checked first, so attempts refused per IP
   never use the shared day quota (\`test/worker/session.test.ts\` "refused attempts from one IP use
   none of the day quota and write nothing").
+- **Gear change while disconnected:** the character's channel record stays after its socket
+  closes (it changes only on the next join or zone change), so a gear change made with no open
+  socket still makes the 1 Durable Object request of a connected one, and nobody receives the
+  look (Inspector measured \`doRequests: 1\` after the socket closed). The game page changes gear
+  only while its game screen is open, so this is a dropped connection or a direct API client. The
+  record is not cleared on close: that would cost the channel object a D1 write on every
+  disconnect, to save one request per offline gear change.
 
 ## One client trying to use up the free limits
 
