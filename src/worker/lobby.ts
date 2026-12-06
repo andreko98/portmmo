@@ -11,6 +11,8 @@ export const MAX_CHANNELS = 50;
 /** What the channel shows of a player. The guest id never leaves the server. */
 export interface PlayerInfo {
   guestId: string;
+  /** Public id, the same on every join of this character (see publicId). */
+  pid: string;
   name: string;
   look: number[];
   level: number;
@@ -38,6 +40,7 @@ export async function joinChannel(
   }
   const player: PlayerInfo = {
     guestId: row.id,
+    pid: await publicId(row.id),
     name: row.name,
     look: row.look.split(',').map(Number),
     level: row.level,
@@ -70,6 +73,16 @@ export async function joinChannel(
     return response;
   }
   return fail(503, 'all_channels_full');
+}
+
+/**
+ * A character's public id in channels: the first 8 hex digits of SHA-256 over its guest id. It stays
+ * the same across reconnects, so after a channel reset the others can match a returning player; it
+ * cannot be turned back into the secret guest id.
+ */
+async function publicId(guestId: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`pid:${guestId}`));
+  return [...new Uint8Array(digest, 0, 4)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 /**

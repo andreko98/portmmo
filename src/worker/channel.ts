@@ -8,7 +8,7 @@
 // blocked_until is written to D1 once, so the lobby refuses its joins without calling any channel.
 // Then the object resets itself: a client that ignores the close frame would otherwise keep a
 // half-open socket whose every message is still delivered (and billed). The other players in the
-// channel reconnect. A socket the server already closed (replaced, moved) can stay half-open the same
+// channel get close 4004 first, and their clients rejoin at once and quietly. A socket the server already closed (replaced, moved) can stay half-open the same
 // way: it may deliver a burst of frames still in flight, which change nothing; one more gets the same
 // cut-off.
 import { DurableObject } from 'cloudflare:workers';
@@ -109,11 +109,7 @@ export class ZoneChannel extends DurableObject<Env> {
     }
     const [client, server] = Object.values(new WebSocketPair()) as [WebSocket, WebSocket];
     this.ctx.acceptWebSocket(server);
-    const me: Attachment = {
-      pid: crypto.randomUUID().slice(0, 8),
-      player,
-      lastEmoteAt,
-    };
+    const me: Attachment = { pid: player.pid, player, lastEmoteAt };
     server.serializeAttachment(me);
 
     const usage = request.headers.get('x-portmmo-usage');
@@ -205,6 +201,16 @@ export class ZoneChannel extends DurableObject<Env> {
       ws.close(4003, 'too_many_messages');
     } catch {
       // already closed by the server (replaced, moved)
+    }
+    // The reset below ends every socket here. Tell the other players first (4004), so their clients
+    // rejoin at once and quietly instead of reporting a lost connection.
+    for (const other of this.ctx.getWebSockets()) {
+      if (other === ws) continue;
+      try {
+        other.close(4004, 'channel_reset');
+      } catch {
+        // already closed
+      }
     }
     try {
       await this.env.DB.prepare('UPDATE characters SET blocked_until = ? WHERE id = ?')

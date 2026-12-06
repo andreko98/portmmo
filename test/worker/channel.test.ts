@@ -73,6 +73,10 @@ describe('channel admission (cap 2)', () => {
     const again = await connect(a.cookie, a.name);
     expect(again.welcome.ch).toBe(1);
     expect(names(again)).toEqual([a.name]);
+    // The public id is stable per character (others can match a returning player), and it is not
+    // a piece of the secret guest id.
+    expect(again.welcome.you).toBe(a.welcome.you);
+    expect(a.cookie.split('.')[2]).not.toContain(a.welcome.you);
     await sleep(100);
     expect(a.client.closed).toBe(true);
     expect(a.client.closeCode).toBe(4001);
@@ -503,13 +507,18 @@ describe('message flood', () => {
     expect(b.client.of('emote').length).toBeLessThanOrEqual(1);
   });
 
-  it('the other players in that channel are disconnected and can join again at once', async () => {
+  it('the other players get 4004 (channel reset) and join again at once with the same pid', async () => {
     const a = await join('meadow');
     const b = await join('meadow');
     for (let i = 0; i < 50; i++) a.client.send({ t: 'emote', id: 'wave' });
     expect(await until(() => b.client.closed)).toBe(true);
+    // A distinct code tells the client that the server reset the channel: rejoin quietly.
+    expect({ flooder: a.client.closeCode, other: b.client.closeCode }).toEqual({
+      flooder: 4003,
+      other: 4004,
+    });
     const back = await connect(b.cookie, b.name);
-    expect(back.welcome).toMatchObject({ zone: 'meadow', ch: a.welcome.ch });
+    expect(back.welcome).toMatchObject({ zone: 'meadow', ch: a.welcome.ch, you: b.welcome.you });
     expect(names(back)).toEqual([b.name]);
   });
 
