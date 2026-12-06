@@ -3,10 +3,12 @@
 // server says -> claiming again pays nothing -> equip changes stats -> shop purchase -> second zone ->
 // emote round trip -> reload keeps the state. Then, in PT and EN: the page never scrolls and the scene
 // stays visible with each tab open; a channel reset caused by a flooding raw client is invisible to
-// the other players, and a real loss is still reported.
+// the other players, and a real loss is still reported. P4: the shop only in town (buy and sell),
+// and the dialog before leaving a hunting zone ahead of the claim interval.
 // Screenshots and a JSON log go to artifacts/e2e.
 //
-//   CHROME_PATH=<chrome.exe> node scripts/e2e.mjs [--base http://127.0.0.1:8790] [--only reset|layout|hunt]
+//   CHROME_PATH=<chrome.exe> node scripts/e2e.mjs [--base http://127.0.0.1:8790]
+//     [--only reset|layout|hunt|gear|trade]
 /* global document, getComputedStyle, window, MutationObserver, innerWidth, innerHeight,
    requestAnimationFrame -- used inside page.evaluate callbacks, which run in the page */
 import { randomBytes } from 'node:crypto';
@@ -20,7 +22,8 @@ const { values } = parseArgs({
   options: {
     base: { type: 'string', default: 'http://127.0.0.1:8790' },
     // `reset`: only the channel reset and connection loss cases; `layout`: only the no-scroll case;
-    // `hunt`: only the cosmetic hunting cases (P2); `gear`: only gear on the character (P3).
+    // `hunt`: only the cosmetic hunting cases (P2); `gear`: only gear on the character (P3);
+    // `trade`: only the town shop and the leave-before-claim dialog (P4).
     only: { type: 'string', default: 'all' },
   },
 });
@@ -49,6 +52,20 @@ const TEXT = {
     level: 'Nível',
     buy: 'Comprar',
     continue: 'Continuar como',
+    town: 'Vila',
+    shopClosed: 'A loja fica na Vila',
+    goTown: 'Ir para a Vila',
+    sell: 'Vender',
+    inUse: 'em uso',
+    claimedIn: 'Coletado na Campina Orvalhada',
+    sold: 'Vendeu:',
+    stayed: 'Você continua na Campina Orvalhada',
+    forfeited: 'Você saiu antes da coleta',
+    dialog: 'Sair antes da coleta?',
+    cancel: 'Cancelar',
+    leave: 'Sair mesmo assim',
+    lost: 'Sair agora perde o progresso',
+    seconds: /A coleta libera em (\d+) s/,
   },
   en: {
     play: 'Play',
@@ -60,6 +77,20 @@ const TEXT = {
     level: 'Level',
     buy: 'Buy',
     continue: 'Continue as',
+    town: 'Town',
+    shopClosed: 'The shop is in town',
+    goTown: 'Go to town',
+    sell: 'Sell',
+    inUse: 'in use',
+    claimedIn: 'Claimed in Dewy Meadow',
+    sold: 'Sold:',
+    stayed: 'You stay in Dewy Meadow',
+    forfeited: 'You left before the claim',
+    dialog: 'Leave before the claim?',
+    cancel: 'Cancel',
+    leave: 'Leave anyway',
+    lost: 'Leaving now loses the progress',
+    seconds: /Claiming opens in (\d+) s/,
   },
 };
 
@@ -250,8 +281,41 @@ async function run(browser, lang, width, log) {
     log,
   );
 
+  // P4: the shop works only in town. In the meadow the tab says so and offers the way there.
   await tab('shop');
-  check(await page.locator('#shop').isVisible(), 'shop tab shown', log);
+  check(
+    (await page.locator('#shop-closed').isVisible()) &&
+      (await page.locator('#shop-closed-text').textContent()).includes(t.shopClosed) &&
+      (await page.locator('#shop button, #sell button').count()) === 0,
+    'in the meadow the shop tab says it is only in town, with no buy or sell button',
+    log,
+  );
+  // The test clock passes the claim interval, so "go to town" pays the meadow first, then moves.
+  await tab('character');
+  await Promise.all([
+    page.waitForResponse((r) => new URL(r.url()).pathname === '/api/me'),
+    page.locator('#advance').click(),
+  ]);
+  await tab('shop');
+  const toTown = await json('/api/zone', () =>
+    page.getByRole('button', { name: t.goTown, exact: true }).click(),
+  );
+  const paid = toTown.body.claim;
+  check(
+    toTown.status === 200 &&
+      toTown.body.state.zone === 'town' &&
+      paid?.kills > 0 &&
+      toTown.body.state.gold === equip.body.state.gold + paid.gold,
+    `go to town after the interval pays the meadow: ${paid?.kills} kills, +${paid?.gold} gold, then moves`,
+    log,
+  );
+  await page.locator('#status', { hasText: t.claimedIn }).waitFor();
+  check(
+    (await page.locator('#status').textContent()).includes(`${paid.kills}`),
+    `the payout is shown: "${await page.locator('#status').textContent()}"`,
+    log,
+  );
+  check(await page.locator('#shop').isVisible(), 'in town the shop opens', log);
   const buy = await json('/api/buy', () =>
     page
       .locator('#shop')
@@ -265,8 +329,8 @@ async function run(browser, lang, width, log) {
     log,
   );
   check(
-    buy.body.state.gold === equip.body.state.gold - 40,
-    `gold ${equip.body.state.gold} -> ${buy.body.state.gold} (price 40)`,
+    buy.body.state.gold === toTown.body.state.gold - 40,
+    `gold ${toTown.body.state.gold} -> ${buy.body.state.gold} (price 40)`,
     log,
   );
   check(
@@ -484,15 +548,9 @@ async function keyboard(browser, log) {
     log,
   );
   check((await focused()).key === 'emote:wave', 'focus stays on the emote button', log);
+  // In the meadow the shop is closed: its one control is "Go to town".
   await openTab('shop');
-  await page.locator('[data-key="shop:oak_club"]').focus();
-  check((await press('Enter', '/api/buy')) === 403, 'Enter on Buy without gold answers 403', log);
-  check(
-    (await page.locator('#status').textContent()).includes('Not enough gold'),
-    'the refusal is announced in the status line',
-    log,
-  );
-  check((await focused()).key === 'shop:oak_club', 'focus stays on the Buy button', log);
+  await page.locator('#go-town').focus();
 
   // Server updates while the shop tab is open: another player joins the channel and waves, and the
   // 1 s pending timer runs. The open tab and the focus must not change.
@@ -505,11 +563,61 @@ async function keyboard(browser, log) {
   check(
     kept.selected === 'tab-shop' &&
       kept.open === 'panel-shop' &&
-      (await focused()).key === 'shop:oak_club',
-    `a join, an emote and the timer keep the shop tab open and focus on Buy (${kept.selected})`,
+      (await focused()).id === 'go-town',
+    `a join, an emote and the timer keep the shop tab open and focus on Go to town (${kept.selected})`,
     log,
   );
   other.ws.close();
+
+  // P4 dialog by keyboard: the meadow was entered seconds ago, so leaving asks first.
+  check(
+    (await press('Enter', '/api/zone')) === 409,
+    'Enter on Go to town before the interval: 409, the dialog opens',
+    log,
+  );
+  await page.locator('#forfeit[open]').waitFor();
+  const inDialog = [(await focused()).id];
+  for (const key of ['Tab', 'Tab', 'Shift+Tab', 'Shift+Tab']) {
+    await page.keyboard.press(key);
+    const now = await focused();
+    inDialog.push(`${now.id}${now.ring === 'solid 3px' ? '' : ' (no ring)'}`);
+  }
+  check(
+    inDialog.join() ===
+      'forfeit-cancel,forfeit-confirm,forfeit-cancel,forfeit-confirm,forfeit-cancel',
+    `focus starts on Cancel and Tab/Shift+Tab stay in the dialog: ${inDialog.join(' > ')}`,
+    log,
+  );
+  await page.keyboard.press('Escape');
+  await page.locator('#forfeit:not([open])').waitFor({ state: 'attached' });
+  check(
+    (await focused()).id === 'go-town' &&
+      (await page.locator('#scene-title').textContent()) !== 'Town',
+    'Esc closes it as Cancel: still in the meadow, focus back on Go to town',
+    log,
+  );
+  check((await press('Enter', '/api/zone')) === 409, 'Enter again opens the dialog again', log);
+  await page.locator('#forfeit[open]').waitFor();
+  await page.keyboard.press('Tab');
+  check(
+    (await press('Enter', '/api/zone')) === 200,
+    'Tab to "Leave anyway" and Enter: the move is sent again with the confirmation and accepted',
+    log,
+  );
+  await page.locator('#scene-title', { hasText: 'Town' }).waitFor();
+  check(
+    (await focused()).id === 'panel-shop',
+    'Go to town is gone in town: focus stays in the shop panel',
+    log,
+  );
+  await page.locator('[data-key="shop:oak_club"]').focus();
+  check((await press('Enter', '/api/buy')) === 403, 'Enter on Buy without gold answers 403', log);
+  check(
+    (await page.locator('#status').textContent()).includes('Not enough gold'),
+    'the refusal is announced in the status line',
+    log,
+  );
+  check((await focused()).key === 'shop:oak_club', 'focus stays on the Buy button', log);
   await openTab('character');
   await page.locator('#claim').focus();
   const claimed = await press('Enter', '/api/claim');
@@ -609,7 +717,8 @@ async function rawGuest() {
 
 /**
  * A player outside the browser, in the given zone's channel. With `gear` ({ weapon, armor } shop item
- * ids) it first earns gold (dev clock +2 h, claim), buys and equips them, so its presence shows them.
+ * ids) it first earns gold (meadow, dev clock +2 h, then the move to town pays it), buys the items in
+ * town (P4: the shop is only there), equips them and moves on, so its presence shows them.
  */
 async function rawPlayer(zone, gear = null) {
   const ip = randomIp();
@@ -627,12 +736,11 @@ async function rawPlayer(zone, gear = null) {
   const guest = await post('/api/guest', {});
   const cookie = /__Host-pm=[^;]+/.exec(guest.headers.get('set-cookie') ?? '')?.[0];
   const { name } = (await guest.json()).state;
-  const moved = await post('/api/zone', { zone }, cookie);
-  if (moved.status !== 200) throw new Error(`raw player zone -> ${moved.status}`);
   if (gear) {
+    await post('/api/zone', { zone: 'meadow' }, cookie);
     await post('/api/dev/clock', { advanceMs: 2 * 3_600_000 }, cookie);
-    const claimed = await post('/api/claim', {}, cookie);
-    if (claimed.status !== 200) throw new Error(`raw player claim -> ${claimed.status}`);
+    const paid = await post('/api/zone', { zone: 'town' }, cookie);
+    if (paid.status !== 200) throw new Error(`raw player to town -> ${paid.status}`);
     for (const [slot, item] of Object.entries(gear)) {
       const bought = await post('/api/buy', { item }, cookie);
       const equipped = await post('/api/equip', { slot, item }, cookie);
@@ -641,6 +749,8 @@ async function rawPlayer(zone, gear = null) {
       }
     }
   }
+  const moved = await post('/api/zone', { zone }, cookie);
+  if (moved.status !== 200) throw new Error(`raw player zone -> ${moved.status}`);
   const ws = new WebSocket(`${base.replace(/^http/, 'ws')}/api/ws`, {
     headers: { Origin: base, Cookie: cookie },
   });
@@ -1111,11 +1221,8 @@ async function perf(browser, log) {
   const others = [];
   try {
     // Every character wears a weapon and an armor (P3): 4 combinations of shop items.
-    await earnGold(h.page, 'pt');
-    for (const id of ['copper_hatchet', 'riveted_jerkin']) {
-      await buyItem(h.page, id);
-      await toggleGear(h, 'pt', id);
-    }
+    await goShopping(h.page, 'pt', ['copper_hatchet', 'riveted_jerkin']);
+    for (const id of ['copper_hatchet', 'riveted_jerkin']) await toggleGear(h, 'pt', id);
     for (let i = 0; i < 39; i++) {
       const weapon = ['oak_club', 'copper_hatchet'][i % 2];
       const armor = ['quilted_vest', 'riveted_jerkin'][(i >> 1) % 2];
@@ -1222,7 +1329,34 @@ async function earnGold(page, lang) {
   return (await claimed.json()).state;
 }
 
-/** Buys a shop item through the Shop tab. */
+/**
+ * The town shop (P4: only there): test clock +2 h, so leaving the meadow pays it without a dialog,
+ * then "Go to town", buy the items, and back to the meadow. Resolves with the state the move paid.
+ */
+async function goShopping(page, lang, ids) {
+  await page.locator('#tab-character').click();
+  await Promise.all([
+    page.waitForResponse((r) => new URL(r.url()).pathname === '/api/me'),
+    page.locator('#advance').click(),
+  ]);
+  await page.locator('#tab-shop').click();
+  const [moved] = await Promise.all([
+    page.waitForResponse((r) => new URL(r.url()).pathname === '/api/zone'),
+    page.locator('#go-town').click(),
+  ]);
+  if (moved.status() !== 200) throw new Error(`to town -> ${moved.status()}`);
+  for (const id of ids) await buyItem(page, id);
+  await page.locator('#tab-zones').click();
+  const [back] = await Promise.all([
+    page.waitForResponse((r) => new URL(r.url()).pathname === '/api/zone'),
+    page.locator('[data-key="zone:meadow"]').click(),
+  ]);
+  if (back.status() !== 200) throw new Error(`back to the meadow -> ${back.status()}`);
+  await page.locator('#scene-title', { hasText: ZONE[lang] }).waitFor();
+  return (await moved.json()).state;
+}
+
+/** Buys a shop item through the Shop tab (in town). */
 async function buyItem(page, id) {
   await page.locator('#tab-shop').click();
   const [bought] = await Promise.all([
@@ -1315,13 +1449,14 @@ async function gear(browser, lang, log) {
     const self = async (h) => (await h.scene()).actors.find((x) => x.self);
     const me = await self(a);
     const levelled = await earnGold(a.page, lang);
-    for (const id of Object.values(GEAR)) await buyItem(a.page, id);
-    await until(async () => (await b.scene()).actors.some((x) => x.pid === me.pid), 5000, 'A on B');
+    await until(async () => (await self(a)).level === levelled.level, 1000, 'own level');
     check(
       (await self(a)).level === levelled.level,
       `own level follows the claim at once: ${me.level} -> ${(await self(a)).level}`,
       log,
     );
+    await goShopping(a.page, lang, Object.values(GEAR));
+    await until(async () => (await b.scene()).actors.some((x) => x.pid === me.pid), 5000, 'A on B');
 
     const delays = [];
     const steps = [
@@ -1425,6 +1560,234 @@ async function gear(browser, lang, log) {
   } finally {
     forger?.ws.close();
     for (const h of [a, b, c]) await h?.context.close();
+  }
+}
+
+// ---------------------------------------------------------------- town shop and dialog (P4)
+
+/** What the dialog shows and where focus is; `box` is inside the window. */
+function dialogState(page) {
+  return page.evaluate(() => {
+    const d = document.getElementById('forfeit');
+    const r = d.getBoundingClientRect();
+    const doc = document.scrollingElement;
+    const labelledBy = document.getElementById(d.getAttribute('aria-labelledby'));
+    return {
+      open: d.open,
+      modal: d.matches(':modal'),
+      ariaModal: d.getAttribute('aria-modal'),
+      name: labelledBy?.textContent ?? '',
+      text: d.textContent.replace(/\s+/g, ' ').trim(),
+      focus: document.activeElement?.id || document.activeElement?.dataset?.key || '',
+      inside:
+        r.top >= 0 && r.left >= 0 && r.bottom <= innerHeight + 0.5 && r.right <= innerWidth + 0.5,
+      noScroll: doc.scrollWidth <= innerWidth && doc.scrollHeight <= innerHeight,
+      size: `${Math.round(r.width)}x${Math.round(r.height)} in ${innerWidth}x${innerHeight}`,
+    };
+  });
+}
+
+/**
+ * The town shop and the leave-before-claim dialog, through the UI: outside town the shop is closed
+ * (no trade button, no trade request); leaving the meadow before the claim interval opens the dialog
+ * (Cancel, Esc, Confirm), which keeps focus and layout under server updates at the 4 viewports; after
+ * the interval "Go to town" pays and shows the payout; in town buy, equip, sell an extra copy, and an
+ * equipped last copy has no sell button.
+ */
+async function trade(browser, lang, log) {
+  const t = TEXT[lang];
+  const h = await hunter(browser, lang);
+  const { page } = h;
+  let other = null;
+  const zoneBodies = [];
+  page.on('request', (r) => {
+    if (new URL(r.url()).pathname === '/api/zone') zoneBodies.push(r.postData());
+  });
+  const consoleErrors = [];
+  page.on('console', (m) => m.type() === 'error' && consoleErrors.push(m.text()));
+  const trades = () =>
+    h.requests.filter((u) => ['/api/buy', '/api/sell'].includes(new URL(u).pathname)).length;
+  const zoneAnswer = (action) =>
+    Promise.all([
+      page.waitForResponse((r) => new URL(r.url()).pathname === '/api/zone'),
+      action(),
+    ]).then(async ([r]) => ({ status: r.status(), body: await r.json() }));
+  try {
+    // 1. Shop closed outside town.
+    await page.locator('#tab-shop').click();
+    check(
+      (await page.locator('#shop-closed-text').textContent()).includes(t.shopClosed) &&
+        (await page.getByRole('button', { name: t.goTown, exact: true }).isVisible()) &&
+        (await page.locator('#panel-shop button').count()) === 1 &&
+        trades() === 0,
+      `meadow: the Shop tab says "${await page.locator('#shop-closed-text').textContent()}", its only button is "${t.goTown}", no trade request sent`,
+      log,
+    );
+
+    // 2. Leaving before the interval: the dialog.
+    await page.locator('#tab-zones').click();
+    const town = page.locator('[data-key="zone:town"]');
+    const refused = await zoneAnswer(() => town.click());
+    await page.locator('#forfeit[open]').waitFor();
+    const opened = await dialogState(page);
+    const seconds = Number(t.seconds.exec(opened.text)?.[1]);
+    check(
+      refused.status === 409 &&
+        refused.body.error === 'would_forfeit' &&
+        opened.modal &&
+        opened.ariaModal === 'true' &&
+        opened.name === t.dialog &&
+        (await page.getByRole('dialog', { name: t.dialog }).isVisible()) &&
+        opened.text.includes(t.lost) &&
+        opened.text.includes(`${refused.body.lost.kills}`) &&
+        seconds > 0 &&
+        seconds <= 60 &&
+        opened.focus === 'forfeit-cancel',
+      `409 would_forfeit -> modal dialog "${opened.name}" (aria-modal, labelled), loss and ${seconds} s left shown, focus on Cancel: "${opened.text}"`,
+      log,
+    );
+    await page.screenshot({ path: join(out, `trade-${lang}-dialog.png`) });
+
+    // Server updates while it is open: a join, an emote, the 1 s timer.
+    other = await rawPlayer('meadow');
+    await until(
+      async () => (await h.scene()).actors.some((x) => x.pid === other.pid),
+      5000,
+      'join',
+    );
+    other.ws.send('{"t":"emote","id":"wave"}');
+    await sleep(1500);
+    const later = await dialogState(page);
+    const secondsLater = Number(t.seconds.exec(later.text)?.[1]);
+    check(
+      later.open && later.focus === 'forfeit-cancel' && secondsLater < seconds,
+      `a join, an emote and the timer keep it open with focus on Cancel; the countdown runs (${seconds} -> ${secondsLater} s)`,
+      log,
+    );
+
+    // No page scroll at the 4 viewports with it open.
+    for (const [width, height] of VIEWPORTS) {
+      await page.setViewportSize({ width, height });
+      await page.waitForTimeout(50);
+      const d = await dialogState(page);
+      check(
+        d.open && d.inside && d.noScroll,
+        `${width}x${height} with the dialog open: no page scroll, dialog ${d.size} inside the window`,
+        log,
+      );
+      if (width === 360) await page.screenshot({ path: join(out, `trade-${lang}-dialog-360.png`) });
+    }
+    await page.setViewportSize({ width: 1280, height: 720 });
+
+    // Cancel, then Esc: still in the meadow, focus back on the zone button, nothing sent.
+    const sentBefore = zoneBodies.length;
+    await page.getByRole('button', { name: t.cancel, exact: true }).click();
+    await page.locator('#status', { hasText: t.stayed }).waitFor();
+    let after = await dialogState(page);
+    check(
+      !after.open && after.focus === 'zone:town' && zoneBodies.length === sentBefore,
+      `Cancel: dialog closed, "${await page.locator('#status').textContent()}", focus back on the Town button, no request`,
+      log,
+    );
+    const again = await zoneAnswer(() => town.click());
+    await page.locator('#forfeit[open]').waitFor();
+    await page.keyboard.press('Escape');
+    await page.locator('#forfeit:not([open])').waitFor({ state: 'attached' });
+    after = await dialogState(page);
+    check(
+      again.status === 409 &&
+        after.focus === 'zone:town' &&
+        (await page.locator('#scene-title').textContent()) === ZONE[lang],
+      'Esc is Cancel: still in the meadow, focus back on the Town button',
+      log,
+    );
+
+    // Confirm: sent again with forfeit: true; moves and loses the time since the last claim.
+    await zoneAnswer(() => town.click());
+    await page.locator('#forfeit[open]').waitFor();
+    const confirmed = await zoneAnswer(() =>
+      page.getByRole('button', { name: t.leave, exact: true }).click(),
+    );
+    await page.locator('#scene-title', { hasText: t.town }).waitFor();
+    check(
+      confirmed.status === 200 &&
+        confirmed.body.claim === null &&
+        confirmed.body.state.zone === 'town' &&
+        JSON.parse(zoneBodies.at(-1)).forfeit === true &&
+        (await page.locator('#status').textContent()).includes(t.forfeited) &&
+        (await dialogState(page)).focus === 'zone:town',
+      `Confirm: resent with forfeit: true -> 200, nothing paid, in town; "${await page.locator('#status').textContent()}"; focus on the Town button`,
+      log,
+    );
+
+    // 3. After the interval: "Go to town" pays the meadow and shows the payout, no dialog.
+    await page.locator('[data-key="zone:meadow"]').click();
+    await page.locator('#scene-title', { hasText: ZONE[lang] }).waitFor();
+    await page.locator('#tab-character').click();
+    await Promise.all([
+      page.waitForResponse((r) => new URL(r.url()).pathname === '/api/me'),
+      page.locator('#advance').click(),
+    ]);
+    await page.locator('#tab-shop').click();
+    const paid = await zoneAnswer(() => page.locator('#go-town').click());
+    await page.locator('#status', { hasText: t.claimedIn }).waitFor();
+    check(
+      paid.status === 200 &&
+        paid.body.claim?.kills > 0 &&
+        !(await dialogState(page)).open &&
+        (await page.locator('#status').textContent()).includes(`+${paid.body.claim.gold}`),
+      `after the interval Go to town pays without a dialog: "${await page.locator('#status').textContent()}"`,
+      log,
+    );
+    check(
+      (await page.locator('#shop').isVisible()) &&
+        (await page.locator('#sell').isVisible()) &&
+        (await dialogState(page)).focus === 'panel-shop',
+      'in town the shop opens with Buy and Sell lists; focus stays in the shop panel',
+      log,
+    );
+
+    // 4. Buy two clubs and a vest, equip a club and the vest, sell the spare club.
+    for (const id of ['oak_club', 'oak_club', 'quilted_vest']) await buyItem(page, id);
+    await toggleGear(h, lang, 'oak_club');
+    await toggleGear(h, lang, 'quilted_vest');
+    await page.locator('#tab-shop').click();
+    const sellButton = page.locator('[data-key="sell:oak_club"]');
+    check(
+      (await sellButton.textContent()) ===
+        (lang === 'pt' ? 'Vender (+20 de ouro)' : 'Sell (+20 gold)') &&
+        (await page.locator('[data-key="sell:quilted_vest"]').count()) === 0 &&
+        (await page.locator('#sell').textContent()).includes(t.inUse),
+      `sell list: "${(await page.locator('#sell').textContent()).replace(/\s+/g, ' ')}"`,
+      log,
+    );
+    await page.screenshot({ path: join(out, `trade-${lang}-shop.png`) });
+    const goldBefore = await stat(page, t.gold);
+    const [soldResponse] = await Promise.all([
+      page.waitForResponse((r) => new URL(r.url()).pathname === '/api/sell'),
+      sellButton.click(),
+    ]);
+    const sold = await soldResponse.json();
+    await page.locator('#status', { hasText: t.sold }).waitFor();
+    check(
+      soldResponse.status() === 200 &&
+        sold.sold.gold === 20 &&
+        sold.state.inventory.oak_club === 1 &&
+        sold.state.weapon === 'oak_club' &&
+        (await stat(page, t.gold)) === goldBefore + 20 &&
+        (await page.locator('[data-key="sell:oak_club"]').count()) === 0,
+      `sold the spare club: +20 gold (${goldBefore} -> ${await stat(page, t.gold)}), "${await page.locator('#status').textContent()}", the equipped last copy has no sell button`,
+      log,
+    );
+    const intended = consoleErrors.filter((e) => e.includes('status of 409')).length;
+    check(
+      h.errors.length === 0 && consoleErrors.length === intended && intended === 3,
+      `no page errors; console errors only the 3 intended 409s (${consoleErrors.join(' | ') || 'none'})`,
+      log,
+    );
+  } finally {
+    other?.ws.close();
+    await h.context.close();
   }
 }
 
@@ -1603,10 +1966,12 @@ const huntCases = [
   ['perf-390', (b, log) => perf(b, log)],
 ];
 const gearCases = ['pt', 'en'].map((lang) => [`gear-${lang}`, (b, log) => gear(b, lang, log)]);
+const tradeCases = ['pt', 'en'].map((lang) => [`trade-${lang}`, (b, log) => trade(b, lang, log)]);
 const cases = [
   ...(values.only === 'all' ? [['keyboard-en-1280', keyboard]] : []),
   ...(values.only === 'all' || values.only === 'hunt' ? huntCases : []),
   ...(values.only === 'all' || values.only === 'gear' ? gearCases : []),
+  ...(values.only === 'all' || values.only === 'trade' ? tradeCases : []),
   ...(values.only === 'all' || values.only === 'layout'
     ? ['pt', 'en'].map((lang) => [`layout-${lang}`, (b, log) => layout(b, lang, log)])
     : []),

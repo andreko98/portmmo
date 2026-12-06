@@ -1,14 +1,17 @@
 // PortMMO client: start screen, game panel and the channel connection. The client only sends
-// choices (play, zone, claim, equip, buy, emote id); every number shown comes from the server, except
-// the "since your last claim" estimate, which uses the same formula and is replaced by the claim.
+// choices (play, zone and its confirmation, claim, equip, buy, sell, emote id); every number shown
+// comes from the server, except the "since your last claim" estimate, which uses the same formula
+// and is replaced by the claim.
 import type {
   ActionResponse,
   GameState,
   PublicPlayer,
+  SellResponse,
   ServerMessage,
   StateResponse,
+  WouldForfeit,
 } from '../shared/api';
-import { EMOTES, ITEMS, SHOP, ZONE_IDS, type EmoteId } from '../shared/content';
+import { EMOTES, ITEMS, SELL, SHOP, ZONE_IDS, ZONES, type EmoteId } from '../shared/content';
 import { computeProgress } from '../shared/progress';
 import { api, ApiError } from './api';
 import { EMOJI, emoteText, STRINGS, type Lang, type Strings } from './i18n';
@@ -97,6 +100,11 @@ function text(id: string, value: string): void {
   $(id).textContent = value;
 }
 
+/** Sets a text only when it changes (no DOM mutation every second for an unchanged text). */
+function quietText(id: string, value: string): void {
+  if ($(id).textContent !== value) $(id).textContent = value;
+}
+
 /** A button rebuilt on each render; `key` lets keepFocus find it again. */
 function button(
   label: string,
@@ -142,6 +150,11 @@ function renderStatic(): void {
   text('players-title', s.playersHere);
   text('dev-title', s.devClock);
   text('advance', s.advance);
+  text('shop-closed-text', s.shopClosed);
+  text('go-town', s.goTown);
+  text('buy-title', s.buyTitle);
+  text('sell-title', s.sellTitle);
+  renderForfeit();
   renderEmoteBar();
   if (connectionText) showConnection(connectionText);
   if (state) renderGame();
@@ -182,7 +195,7 @@ function renderGameNow(): void {
     ...ZONE_IDS.map((zone) =>
       button(
         `${s.zones[zone] ?? zone} (${s.zoneHint[zone] ?? ''})`,
-        () => void changeZone(zone),
+        () => void changeZone(zone, `[data-key="zone:${zone}"]`),
         `zone:${zone}`,
         { ariaPressed: String(zone === st.zone) },
       ),
@@ -227,7 +240,23 @@ function bonusText(id: string): string {
     .join(', ');
 }
 
+/**
+ * The shop works only in town (the server refuses elsewhere). Outside town the tab says so and offers
+ * the way there; no buy or sell button exists, so no trade request can be sent.
+ */
 function renderShop(itemName: (id: string) => string, st: GameState): void {
+  const inTown = st.zone === 'town';
+  const closed = $('shop-closed');
+  const closing = closed.contains(document.activeElement);
+  closed.hidden = inTown;
+  $('shop-open').hidden = !inTown;
+  if (!inTown) {
+    $('shop').replaceChildren();
+    $('sell').replaceChildren();
+    return;
+  }
+  // "Go to town" had focus and is now hidden: keep focus in the shop panel.
+  if (closing) $('panel-shop').focus();
   $('shop').replaceChildren(
     ...Object.entries(SHOP).map(([id, price]) => {
       const li = document.createElement('li');
@@ -242,6 +271,23 @@ function renderShop(itemName: (id: string) => string, st: GameState): void {
       );
       return li;
     }),
+  );
+  // Sell: one button per item with a copy to spare. An equipped item stays counted in the bag, so
+  // its last copy is "in use" and cannot be sold.
+  const owned = Object.entries(st.inventory).filter(([id, n]) => n > 0 && Object.hasOwn(SELL, id));
+  $('sell').replaceChildren(
+    ...(owned.length === 0
+      ? [Object.assign(document.createElement('li'), { textContent: s.nothingToSell })]
+      : owned.map(([id, count]) => {
+          const li = document.createElement('li');
+          const label = document.createElement('span');
+          const inUse = (st.weapon === id ? 1 : 0) + (st.armor === id ? 1 : 0);
+          label.textContent = `${itemName(id)} ×${count}${count <= inUse ? ` · ${s.inUse}` : ''}`;
+          li.append(label);
+          if (count > inUse)
+            li.append(button(s.sell(SELL[id]!), () => void sell(id), `sell:${id}`));
+          return li;
+        })),
   );
 }
 
@@ -269,6 +315,7 @@ function renderPending(): void {
   }
   const wait = Math.ceil(Math.max(0, state.cooldownMs - (Date.now() - stateAt)) / 1000);
   text('claim', wait > 0 ? s.wait(wait) : s.claim);
+  renderForfeit();
 }
 
 type ConnectionText = 'connecting' | 'reconnecting' | 'replaced' | 'flooded';
@@ -367,10 +414,13 @@ async function play(): Promise<void> {
   }
 }
 
-function describeClaim(response: ActionResponse): string {
+/** The claim's result; `zone` names the zone it was farmed in when a zone change paid it. */
+function describeClaim(response: ActionResponse, zone?: string): string {
   const c = response.claim;
   if (!c) return '';
-  const parts = [s.claimed(c.kills, c.xp, c.gold)];
+  const parts = [
+    zone ? s.claimedIn(zone, c.kills, c.xp, c.gold) : s.claimed(c.kills, c.xp, c.gold),
+  ];
   if (c.levels > 0) parts.push(s.levelUp(response.state.level));
   const drops = Object.entries(c.drops).map(([id, n]) => `${s.items[id] ?? id} ×${n}`);
   if (drops.length) parts.push(s.found(drops.join(', ')));
@@ -393,16 +443,93 @@ async function claim(): Promise<void> {
   }
 }
 
-async function changeZone(zone: string): Promise<void> {
+/**
+ * Moves to a zone. Leaving a hunting zone pays its progress when the claim interval has passed;
+ * before that the server answers 409 would_forfeit and the dialog asks for a confirmation, which
+ * sends the move again with `forfeit: true`. `opener` finds the button that gets focus back.
+ */
+async function changeZone(zone: string, opener: string, forfeit = false): Promise<void> {
+  const from = state?.zone ?? '';
   try {
-    const response = await api<ActionResponse>('/api/zone', { zone });
+    const response = await api<ActionResponse>('/api/zone', forfeit ? { zone, forfeit } : { zone });
     setState(response.state);
-    status(describeClaim(response));
+    status(response.state.zone === from ? '' : describeMove(from, response));
     if (response.state.zone !== socketZone) connect();
   } catch (error) {
-    status(errorText(error));
+    if (error instanceof ApiError && error.code === 'would_forfeit' && !forfeit) {
+      const body = error.body as unknown as WouldForfeit;
+      setState(body.state);
+      openForfeit(zone, opener, body);
+    } else {
+      status(errorText(error));
+    }
   }
 }
+
+/** Town farms nothing: leaving it reports nothing. A hunting zone reports its payout or the loss. */
+function describeMove(from: string, response: ActionResponse): string {
+  if (!ZONES[from]?.monsters.length) return '';
+  return response.claim ? describeClaim(response, s.zones[from] ?? from) : s.forfeited;
+}
+
+// ---------------------------------------------------------------- leave-before-claim dialog
+
+/**
+ * Modal dialog (native <dialog>, showModal: the page behind is inert). Focus starts on Cancel, Tab
+ * and Shift+Tab stay inside, Esc is Cancel, and focus goes back to the button that opened it. Server
+ * updates only change its countdown text, so they never close it or move focus.
+ */
+const dialog = $<HTMLDialogElement>('forfeit');
+let forfeit: { zone: string; opener: string; until: number; lost: WouldForfeit['lost'] } | null =
+  null;
+
+function openForfeit(zone: string, opener: string, body: WouldForfeit): void {
+  forfeit = { zone, opener, until: Date.now() + body.retryAfterMs, lost: body.lost };
+  renderForfeit();
+  if (dialog.open) return;
+  dialog.returnValue = ''; // Esc closes without a value: it must not reuse an earlier "confirm"
+  dialog.showModal();
+  $('forfeit-cancel').focus();
+}
+
+function renderForfeit(): void {
+  text('forfeit-title', s.forfeitTitle);
+  text('forfeit-cancel', s.cancel);
+  text('forfeit-confirm', s.leaveAnyway);
+  if (!forfeit) return;
+  const left = Math.ceil((forfeit.until - Date.now()) / 1000);
+  // The loss as the server computed it when the move was refused.
+  const { elapsedMs, kills, xp, gold } = forfeit.lost;
+  const lost = s.forfeitText(Math.round(elapsedMs / 1000), kills, xp, gold);
+  quietText('forfeit-text', left > 0 ? lost : s.forfeitReady);
+  quietText('forfeit-wait', left > 0 ? s.forfeitWait(left) : '');
+}
+
+/** Focus back on the opener; when it is gone (e.g. "go to town" after arriving), on its panel. */
+function focusOpener(selector: string): void {
+  const el = document.querySelector<HTMLElement>(selector);
+  if (el && el.offsetParent !== null) el.focus();
+  else el?.closest<HTMLElement>('[role="tabpanel"]')?.focus();
+}
+
+$('forfeit-cancel').addEventListener('click', () => dialog.close('cancel'));
+$('forfeit-confirm').addEventListener('click', () => dialog.close('confirm'));
+dialog.addEventListener('keydown', (event) => {
+  if (event.key !== 'Tab') return;
+  const items = [$('forfeit-cancel'), $('forfeit-confirm')];
+  const at = items.indexOf(document.activeElement as HTMLElement);
+  const next = event.shiftKey ? (at <= 0 ? items.length - 1 : at - 1) : (at + 1) % items.length;
+  event.preventDefault();
+  items[next]!.focus();
+});
+dialog.addEventListener('close', () => {
+  const pending = forfeit;
+  forfeit = null;
+  if (!pending) return;
+  focusOpener(pending.opener);
+  if (dialog.returnValue === 'confirm') void changeZone(pending.zone, pending.opener, true);
+  else status(s.stayed(s.zones[state?.zone ?? ''] ?? ''));
+});
 
 async function equip(slot: 'weapon' | 'armor', item: string | null): Promise<void> {
   try {
@@ -422,6 +549,18 @@ async function buy(item: string): Promise<void> {
   } catch (error) {
     status(errorText(error));
   }
+}
+
+async function sell(item: string): Promise<void> {
+  try {
+    const response = await api<SellResponse>('/api/sell', { item });
+    setState(response.state);
+    status(s.sold(s.items[item] ?? item, response.sold.gold));
+  } catch (error) {
+    status(errorText(error));
+  }
+  // The last spare copy is gone with its button: keep focus in the shop panel.
+  if (document.activeElement === document.body) $('panel-shop').focus();
 }
 
 function sendEmote(id: EmoteId): void {
@@ -570,6 +709,7 @@ async function advance(): Promise<void> {
 $('play').addEventListener('click', () => void play());
 $('claim').addEventListener('click', () => void claim());
 $('advance').addEventListener('click', () => void advance());
+$('go-town').addEventListener('click', () => void changeZone('town', '#go-town'));
 for (const el of document.querySelectorAll('[data-lang-toggle]')) {
   el.addEventListener('click', () => {
     lang = lang === 'pt' ? 'en' : 'pt';

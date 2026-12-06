@@ -151,7 +151,17 @@
             tabindex="0"
             hidden
           >
-            <ul id="shop" class="list"></ul>
+            <!-- Outside town: why the shop is closed, and a way there. No buy or sell buttons. -->
+            <div id="shop-closed" hidden>
+              <p id="shop-closed-text"></p>
+              <button id="go-town" class="button button--primary" type="button"></button>
+            </div>
+            <div id="shop-open">
+              <h2 id="buy-title"></h2>
+              <ul id="shop" class="list"></ul>
+              <h2 id="sell-title" class="list-title"></h2>
+              <ul id="sell" class="list"></ul>
+            </div>
           </section>
           <section
             id="panel-zones"
@@ -176,6 +186,22 @@
           <p id="status" class="status" role="status"></p>
         </div>
       </main>
+      <!-- Leaving a hunting zone before the claim interval: the server asks for a confirmation. -->
+      <dialog
+        id="forfeit"
+        class="dialog"
+        aria-modal="true"
+        aria-labelledby="forfeit-title"
+        aria-describedby="forfeit-text forfeit-wait"
+      >
+        <h2 id="forfeit-title"></h2>
+        <p id="forfeit-text"></p>
+        <p id="forfeit-wait"></p>
+        <div class="dialog__actions">
+          <button id="forfeit-cancel" class="button" type="button"></button>
+          <button id="forfeit-confirm" class="button button--primary" type="button"></button>
+        </div>
+      </dialog>
     </div>
     <script type="module" src="./main.ts"></script>
   </body>

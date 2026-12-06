@@ -354,6 +354,34 @@ p {
   white-space: nowrap;
 }
 
+.list-title {
+  margin-top: 1rem;
+}
+
+/* Confirmation dialog: centered by the browser (modal), never wider or taller than the window. */
+.dialog {
+  max-width: min(28rem, calc(100vw - 2rem));
+  max-height: calc(100dvh - 2rem);
+  overflow-y: auto;
+  padding: 1.1rem;
+  background: var(--card);
+  color: #e8edf5;
+  border: 1px solid var(--gold);
+  border-radius: 10px;
+}
+
+.dialog::backdrop {
+  background: rgb(5 8 14 / 0.7);
+}
+
+.dialog__actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
 .status {
   flex: none;
   min-height: 1.5em;
