@@ -63,7 +63,7 @@ their players its own `CF-Connecting-IP` (the dev server passes it through; prod
 | ------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
 | Health                         | `npm run doctor`                                                                                                      |
 | Browser flow (PT/EN, 1280/390) | `CHROME_PATH=<chrome.exe> npm run e2e` (Chrome or Chrome for Testing; uses `playwright-core`)                         |
-| Channel reset and outage only  | `CHROME_PATH=<chrome.exe> npm run e2e -- --only reset` (the `reset-*` and `outage-*` cases, PT and EN, about 1 min)   |
+| Channel reset and outage only  | `CHROME_PATH=<chrome.exe> npm run e2e -- --only reset` (the `reset-*` and `outage-*` cases, PT and EN, about 40 s)    |
 | Budget per player-day          | `npm run budget` (about 3 min; rewrites `docs/budget.md`, raw numbers in `artifacts/budget.json`)                     |
 | Message flood over real TCP    | `node scripts/flood-check.mjs` (a client that ignores the close frame: flood, moved, replaced; 20 `ok`, exit 0)       |
 | By hand                        | Open `http://127.0.0.1:8790/?dev=1` (add `&lang=en` for English); the test clock panel appears only on the dev server |
@@ -111,7 +111,7 @@ Repeat with `--preset=desktop` and with `http://127.0.0.1:8790/?lang=en`.
 | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Health            | Doctor output above; `test/worker/health.test.ts`                                                                                                         |
 | Browser flow      | `npm run e2e` exits 0 and prints one `ok` line per check; `artifacts/e2e/e2e.json` and three screenshots per language and width                           |
-| Channel reset     | The `reset-pt`, `reset-en`, `outage-pt` and `outage-en` parts of `npm run e2e` (16 and 2 `ok` lines each); `artifacts/e2e/reset-<lang>.png`               |
+| Channel reset     | The `reset-pt`, `reset-en`, `outage-pt` and `outage-en` parts of `npm run e2e` (16 and 4 `ok` lines each); `artifacts/e2e/reset-<lang>.png`               |
 | Budget            | A fresh `npm run budget` run reproduces the request, row and message counts in the committed `docs/budget.md` (only the date and local wall times change) |
 | Keyboard          | The `keyboard-en-1280` part of `npm run e2e`: Tab reaches every button with a 3 px ring, Enter and Space work, focus stays on the control after updates   |
 | Production config | `scripts/prod-check.mjs` exits 0 in all four setups above: 15 `ok` lines when configured, 6 when the keys are missing or invalid                          |

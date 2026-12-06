@@ -686,7 +686,9 @@ async function resetWith(players, slow, log, lang) {
 /**
  * A real loss is still reported. Chrome's offline mode does not end an open WebSocket (measured), so
  * the page's WebSocket is routed through Playwright: the "server" closes it with 1006 and refuses
- * every reconnect until it is back.
+ * every reconnect until it is back. Then a reset (4004) while the server is down: the quiet rejoin
+ * fails, so the page must fall back to the lost-connection text and its back-off, not retry quietly
+ * in a loop.
  */
 async function outage(browser, lang, log) {
   let down = false;
@@ -701,23 +703,35 @@ async function outage(browser, lang, log) {
     ws.connectToServer();
     live.push(ws);
   });
+  const line = () => player.page.locator('#channel').textContent();
+  const backOnline = async () => {
+    down = false;
+    await until(async () => /· \d+ /.test(await line()), 20_000, 'the channel line to come back');
+    check(true, `back online: "${await line()}"`, log);
+  };
   try {
     down = true;
-    for (const ws of live) ws.close({ code: 1006 });
+    for (const ws of live.splice(0)) ws.close({ code: 1006 });
     await until(async () => refused >= 2, 10_000, 'two refused reconnects');
-    const during = await player.page.locator('#channel').textContent();
+    const during = await line();
     check(
       during.includes(LOST[lang]),
       `outage: after ${refused} refused reconnects the line says "${during}"`,
       log,
     );
-    down = false;
-    await until(
-      async () => /· \d+ /.test(await player.page.locator('#channel').textContent()),
-      20_000,
-      'the channel line to come back',
+    await backOnline();
+    down = true;
+    const refusedBefore = refused;
+    for (const ws of live.splice(0)) ws.close({ code: 4004, reason: 'channel_reset' });
+    await sleep(2500);
+    const tries = refused - refusedBefore;
+    const afterReset = await line();
+    check(
+      afterReset.includes(LOST[lang]) && tries >= 1 && tries <= 3,
+      `reset while down: ${tries} tries in 2.5 s (quiet one, then back-off), line "${afterReset}"`,
+      log,
     );
-    check(true, `back online: "${await player.page.locator('#channel').textContent()}"`, log);
+    await backOnline();
   } finally {
     await player.context.close();
   }
