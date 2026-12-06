@@ -13,8 +13,8 @@
     {
       "binding": "DB",
       "database_name": "portmmo",
-      // Placeholder: replace with the id printed by `wrangler d1 create portmmo` (see README).
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      // The production database, from `wrangler d1 create portmmo` (2026-12-06, region ENAM).
+      "database_id": "ba6c5f7a-433d-4a66-bf46-f38e68e9ef5c",
       "migrations_dir": "migrations",
     },
   ],
