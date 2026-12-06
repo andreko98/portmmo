@@ -1,0 +1,65 @@
+# VERIFY: how to prove PortMMO works
+
+Every claim about PortMMO should be checkable with the commands below. When a feature changes,
+update its row in the feature map in the same commit.
+
+## One command for everything that needs no server
+
+```sh
+npm ci && npm run verify
+```
+
+`verify` runs, in order: Prettier check, ESLint, type checks (`wrangler types --check` + three
+`tsc` projects), unit tests (Node), Worker integration tests (workerd with the production config,
+real D1 and Durable Objects), the client build, and `wrangler deploy --dry-run`. It opens no fixed
+port.
+
+## Launch
+
+```sh
+npm run launch
+```
+
+Builds the client, creates `.dev.vars` with a random local session key if it is missing, applies
+the D1 migrations to the local database in `.wrangler/state`, and starts `wrangler dev` with the
+dev config (`wrangler.dev.jsonc`) on `http://127.0.0.1:8790` (inspector port 8791). It refuses to
+start if either port is busy and writes the process ID to `.wrangler/serve-8790.json`.
+
+## Doctor
+
+```sh
+npm run doctor
+```
+
+Expected: `http://127.0.0.1:8790/api/health -> 200 {"status":"ok","migration":"0001_init.sql"}`.
+`migration` is the last D1 migration applied. A `503` means the database is missing or not
+migrated.
+
+## Drive
+
+| Feature | How to exercise it |
+| ------- | ------------------ |
+| Health  | `npm run doctor`   |
+
+## Evidence
+
+| Feature | What proves it                                    |
+| ------- | ------------------------------------------------- |
+| Health  | Doctor output above; `test/worker/health.test.ts` |
+
+## Cleanup
+
+```sh
+npm run stop
+```
+
+Kills only the process tree that `launch` started (from `.wrangler/serve-8790.json`) and reports
+whether ports 8790 and 8791 are free. Local data stays in `.wrangler/state`; delete that folder to
+start from an empty database.
+
+## Feature map
+
+| Feature                                 | Code                                   | Tests                        |
+| --------------------------------------- | -------------------------------------- | ---------------------------- |
+| Health endpoint with migration version  | `src/worker/app.ts`                    | `test/worker/health.test.ts` |
+| Production and dev configs stay in sync | `wrangler.jsonc`, `wrangler.dev.jsonc` | `test/unit/config.test.ts`   |

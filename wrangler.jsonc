@@ -1,0 +1,30 @@
+// Production configuration. `wrangler deploy` uses this file. It has no dev clock: the entry point
+// src/worker/index.ts never imports the dev entry. Local development uses wrangler.dev.jsonc.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "portmmo",
+  "main": "src/worker/index.ts",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "./dist/client",
+    "run_worker_first": ["/api/*"],
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "portmmo",
+      // Placeholder: replace with the id printed by `wrangler d1 create portmmo` (see README).
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations",
+    },
+  ],
+  "durable_objects": {
+    "bindings": [{ "name": "CHANNEL", "class_name": "ZoneChannel" }],
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["ZoneChannel"] }],
+  "vars": {
+    "CHANNEL_CAP": "40",
+    "GUEST_LIMIT_PER_DAY": "1000",
+    "GUEST_LIMIT_PER_IP_HOUR": "5",
+  },
+}

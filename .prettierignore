@@ -1,0 +1,5 @@
+dist/
+.wrangler/
+artifacts/
+package-lock.json
+worker-configuration.d.ts
