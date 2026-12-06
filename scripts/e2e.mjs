@@ -570,11 +570,20 @@ async function browserPlayer(browser, lang, route) {
       subtree: true,
     });
     new MutationObserver(record).observe(list, { childList: true });
+    // Every change of the connection live region (what a screen reader would announce).
+    const region = document.getElementById('connection');
+    const announced = (window.connectionLog = []);
+    new MutationObserver(() => announced.push(region.textContent)).observe(region, {
+      childList: true,
+      characterData: true,
+      subtree: true,
+    });
   });
   const count = () => page.locator('#players li').count();
   const channelLog = () => page.evaluate(() => window.channelLog);
   const mark = (label) => page.evaluate((l) => window.channelLog.push({ mark: l }), label);
-  return { context, page, errors, sockets, requests, count, channelLog, mark };
+  const connectionLog = () => page.evaluate(() => window.connectionLog);
+  return { context, page, errors, sockets, requests, count, channelLog, connectionLog, mark };
 }
 
 async function until(condition, ms, what) {
@@ -731,9 +740,16 @@ async function resetWith(players, slow, log, lang) {
   const flooder = await rawFlooder();
   await until(() => same(n + 1), 5000, 'the flooder listed in both pages');
   const before = await Promise.all(players.map((p) => p.page.locator('#channel').textContent()));
+  const roles = await players[0].page.evaluate(() => {
+    const line = document.getElementById('channel');
+    return {
+      line: `${line.getAttribute('role')}/${line.getAttribute('aria-live')}`,
+      region: document.getElementById('connection').getAttribute('role'),
+    };
+  });
   check(
-    (await players[0].page.locator('#channel').getAttribute('role')) === 'status',
-    'the channel line is a polite live region (role="status"), so what it shows is announced',
+    roles.line === 'null/null' && roles.region === 'status',
+    `the count line is plain (role/aria-live ${roles.line}); connection problems have their own live region (role="${roles.region}")`,
     log,
   );
   check(before[0] === before[1], `both in "${before[0]}" with the flooder`, log);
@@ -790,6 +806,12 @@ async function resetWith(players, slow, log, lang) {
       `player ${i + 1}: the rejoin was 1 WebSocket and no other request (${JSON.stringify(extra)})`,
       log,
     );
+    const announced = await p.connectionLog();
+    check(
+      announced.length === 0,
+      `player ${i + 1}: the connection live region got ${announced.length} changes through the joins and leaves of the flooder, the second page and the slow player and its own quiet rejoin (${JSON.stringify(announced)})`,
+      log,
+    );
     const [first, second] = p.sockets.map((s) => s.welcomes[0]);
     check(
       second.zone === first.zone && second.ch === first.ch && second.you === first.you,
@@ -831,11 +853,16 @@ async function outage(browser, lang, log) {
     ws.connectToServer();
     live.push(ws);
   });
-  const line = () => player.page.locator('#channel').textContent();
+  const line = () => player.page.locator('#connection').textContent();
+  const count = () => player.page.locator('#channel');
   const backOnline = async () => {
     down = false;
-    await until(async () => /· \d+ /.test(await line()), 20_000, 'the channel line to come back');
-    check(true, `back online: "${await line()}"`, log);
+    await until(
+      async () => (await line()) === '' && (await count().isVisible()),
+      20_000,
+      'the live region to clear and the count line to come back',
+    );
+    check(true, `back online: region empty, line "${await count().textContent()}"`, log);
   };
   try {
     down = true;
@@ -846,9 +873,13 @@ async function outage(browser, lang, log) {
       .getByRole('status')
       .filter({ hasText: LOST[lang] })
       .getAttribute('id');
+    const recorded = await player.connectionLog();
     check(
-      announced === 'channel',
-      `outage: the lost text is in the live region #${announced}`,
+      announced === 'connection' &&
+        !(await count().isVisible()) &&
+        recorded.length === 1 &&
+        recorded[0].includes(LOST[lang]),
+      `outage: the lost text is in the live region #${announced} once across ${refused} retries (recorded by the same observer the reset case uses: ${JSON.stringify(recorded)}) and replaces the count line`,
       log,
     );
     check(
@@ -924,6 +955,17 @@ function measure(page) {
     const tabs = document.getElementById('tabs');
     m.tabsFit = tabs.scrollWidth <= tabs.clientWidth && inside(box(tabs));
     m.statusShown = inside(box(document.getElementById('status')));
+    const claim = document.getElementById('claim');
+    if (claim.offsetParent !== null) {
+      const k = box(claim);
+      m.claimShown =
+        inside(k) &&
+        [0.5, 0.1, 0.9].every((x) =>
+          [0.5, 0.2, 0.8].every(
+            (y) => document.elementFromPoint(k.left + k.width * x, k.top + k.height * y) === claim,
+          ),
+        );
+    }
     return m;
   });
 }
@@ -966,6 +1008,16 @@ async function layout(browser, lang, log) {
         await page.waitForTimeout(50);
         const m = await measure(page);
         if (m.panelScrolls) inside.push(tab);
+        if (tab === 'character') {
+          check(
+            m.claimShown,
+            `${width}x${height}: Claim whole and uncovered with the Character tab open, no scrolling`,
+            log,
+          );
+          if (width === 360) {
+            await page.screenshot({ path: join(out, `layout-${lang}-360x640-character.png`) });
+          }
+        }
         check(
           m.noScroll &&
             m.canvasShown &&

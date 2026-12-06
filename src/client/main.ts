@@ -143,6 +143,7 @@ function renderStatic(): void {
   text('dev-title', s.devClock);
   text('advance', s.advance);
   renderEmoteBar();
+  if (connectionText) showConnection(connectionText);
   if (state) renderGame();
 }
 
@@ -268,6 +269,20 @@ function renderPending(): void {
   }
   const wait = Math.ceil(Math.max(0, state.cooldownMs - (Date.now() - stateAt)) / 1000);
   text('claim', wait > 0 ? s.wait(wait) : s.claim);
+}
+
+type ConnectionText = 'connecting' | 'reconnecting' | 'replaced' | 'flooded';
+let connectionText: ConnectionText | null = null;
+
+/**
+ * Connection problems (connecting, lost, replaced, flooded) have their own polite live region, so they
+ * are announced and the player count is not. While one is shown, it replaces the count on screen.
+ */
+function showConnection(key: ConnectionText | null): void {
+  connectionText = key;
+  const value = key ? s[key] : '';
+  if ($('connection').textContent !== value) text('connection', value);
+  $('channel').hidden = key !== null;
 }
 
 function renderChannel(): void {
@@ -414,7 +429,8 @@ function connect(quiet = false): void {
   }
   socketZone = state.zone;
   rejoining = quiet;
-  if (!quiet) text('channel', s.connecting);
+  // A retry keeps "Lost… Retrying…", so an outage is announced once, not on every attempt.
+  if (!quiet && connectionText !== 'reconnecting') showConnection('connecting');
   const ws = new WebSocket(
     `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/api/ws`,
   );
@@ -425,11 +441,11 @@ function connect(quiet = false): void {
     socket = null;
     // 4001: another tab joined; 4002: the character changed zone (this tab's changeZone reconnects).
     if (event.code === 4001 || event.code === 4002) {
-      text('channel', s.replaced);
+      showConnection('replaced');
       return;
     }
     if (event.code === 4003) {
-      text('channel', s.flooded); // too many messages: the server refuses joins for 5 min
+      showConnection('flooded'); // too many messages: the server refuses joins for 5 min
       return;
     }
     // 4004: the server reset the channel because another player was cut off. Rejoin at once and
@@ -439,7 +455,7 @@ function connect(quiet = false): void {
       return;
     }
     rejoining = false;
-    text('channel', s.reconnecting);
+    showConnection('reconnecting');
     const delay = Math.min(30_000, 1000 * 2 ** retry++);
     window.setTimeout(() => {
       if (!socket) connect();
@@ -451,6 +467,7 @@ function onMessage(message: ServerMessage): void {
   switch (message.t) {
     case 'welcome': {
       retry = 0;
+      showConnection(null);
       const players = new Map(message.players.map((p) => [p.pid, p]));
       // After a reset, the players who were here and have not rejoined yet stay listed for a moment,
       // so the list does not shrink while everyone reconnects.

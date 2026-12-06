@@ -46,7 +46,9 @@
         <section class="scene" aria-labelledby="scene-title">
           <div class="scene__head">
             <h1 id="scene-title" class="scene__title" tabindex="-1"></h1>
-            <p id="channel" class="scene__channel" role="status"></p>
+            <p id="channel" class="scene__channel"></p>
+            <!-- Only connection problems go here, so the player count is never announced. -->
+            <p id="connection" class="scene__channel" role="status"></p>
           </div>
           <div class="scene__view">
             <canvas id="canvas" class="scene__canvas" aria-hidden="true"></canvas>
@@ -115,11 +117,11 @@
             aria-labelledby="tab-character"
             tabindex="0"
           >
-            <dl id="stats" class="stats"></dl>
-            <progress id="xp-bar" class="xp-bar" max="1" value="0"></progress>
             <h2 id="progress-title"></h2>
             <p id="pending"></p>
             <button id="claim" class="button button--primary" type="button"></button>
+            <dl id="stats" class="stats"></dl>
+            <progress id="xp-bar" class="xp-bar" max="1" value="0"></progress>
             <div id="dev" class="dev" hidden>
               <h2 id="dev-title"></h2>
               <button id="advance" class="button" type="button"></button>
