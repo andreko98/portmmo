@@ -11,7 +11,8 @@ const pt = {
   continueAs: (name: string) => `Continuar como ${name}`,
   savedNote: 'Sem cadastro: seu personagem fica salvo neste navegador por um cookie.',
   switchLang: 'English',
-  switchLangLabel: 'Mudar o idioma para inglês',
+  // The accessible name starts with the visible text (WCAG 2.5.3, label in name).
+  switchLangLabel: 'English: mudar o idioma para inglês',
   character: 'Personagem',
   level: 'Nível',
   xp: 'XP',
@@ -107,7 +108,7 @@ const en: Strings = {
   continueAs: (name) => `Continue as ${name}`,
   savedNote: 'No sign-up: your character is saved in this browser by a cookie.',
   switchLang: 'Português',
-  switchLangLabel: 'Switch the language to Portuguese',
+  switchLangLabel: 'Português: switch the language to Portuguese',
   character: 'Character',
   level: 'Level',
   xp: 'XP',

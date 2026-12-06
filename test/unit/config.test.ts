@@ -22,8 +22,19 @@ describe('wrangler configs', () => {
     expect(production['migrations']).toEqual([{ tag: 'v1', new_sqlite_classes: ['ZoneChannel'] }]);
   });
 
-  it('dev config differs from production only in name and entry point', () => {
-    const strip = ({ name: _name, main: _main, ...rest }: Record<string, unknown>) => rest;
+  it('dev config differs from production only in name, entry point and the D1 id', () => {
+    // The dev config only uses the local database, so only wrangler.jsonc needs the real id.
+    const strip = ({
+      name: _name,
+      main: _main,
+      d1_databases,
+      ...rest
+    }: Record<string, unknown>) => ({
+      ...rest,
+      d1_databases: (d1_databases as Record<string, unknown>[]).map(
+        ({ database_id: _id, ...db }) => db,
+      ),
+    });
     expect(dev['main']).toBe('src/worker/dev.ts');
     expect(dev['name']).not.toBe(production['name']);
     expect(strip(dev)).toEqual(strip(production));

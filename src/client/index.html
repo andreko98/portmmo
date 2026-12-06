@@ -29,7 +29,7 @@
           class="button button--link"
           type="button"
           data-lang-toggle
-          aria-label="Mudar o idioma para inglês"
+          aria-label="English: mudar o idioma para inglês"
         >
           English
         </button>
@@ -40,11 +40,11 @@
       <header class="bar">
         <p class="bar__brand">PortMMO</p>
         <p id="who" class="bar__who"></p>
-        <button class="button button--link" type="button" data-lang-toggle></button>
+        <button id="lang-game" class="button button--link" type="button" data-lang-toggle></button>
       </header>
       <main class="layout">
         <section class="scene" aria-labelledby="scene-title">
-          <h1 id="scene-title" class="scene__title"></h1>
+          <h1 id="scene-title" class="scene__title" tabindex="-1"></h1>
           <canvas id="canvas" class="scene__canvas" aria-hidden="true"></canvas>
           <p id="channel" class="scene__channel"></p>
           <h2 id="players-title" class="sr-only"></h2>

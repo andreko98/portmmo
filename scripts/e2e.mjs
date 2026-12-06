@@ -4,6 +4,7 @@
 // emote round trip -> reload keeps the state. Screenshots and a JSON log go to artifacts/e2e.
 //
 //   CHROME_PATH=<chrome.exe> node scripts/e2e.mjs [--base http://127.0.0.1:8790]
+/* global document, getComputedStyle -- used inside page.evaluate callbacks, which run in the page */
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
@@ -328,6 +329,100 @@ async function run(browser, lang, width, log) {
 /** Names of characters whose browser context is already closed; they must not linger in channels. */
 const closedRuns = [];
 
+/**
+ * Keyboard only (brief item 10): every button is reachable with Tab and shows a visible focus ring,
+ * Enter and Space work, and focus stays on the control after the screen updates.
+ */
+async function keyboard(browser, log) {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const page = await context.newPage();
+  const frames = { sent: [], received: [] };
+  page.on('websocket', (ws) => {
+    ws.on('framesent', (f) => frames.sent.push(String(f.payload)));
+    ws.on('framereceived', (f) => frames.received.push(String(f.payload)));
+  });
+  const focused = () =>
+    page.evaluate(() => {
+      const el = document.activeElement;
+      const style = el ? getComputedStyle(el) : null;
+      return {
+        id: el?.id ?? '',
+        key: el?.dataset?.key ?? '',
+        text: el?.textContent?.trim() ?? '',
+        ring: style ? `${style.outlineStyle} ${style.outlineWidth}` : '',
+      };
+    });
+  const press = (key, path) =>
+    Promise.all([
+      page.waitForResponse((r) => new URL(r.url()).pathname === path),
+      page.keyboard.press(key),
+    ]).then(([r]) => r.status());
+
+  await page.goto(`${base}/?lang=en`, { waitUntil: 'networkidle' });
+  await page.keyboard.press('Tab');
+  let f = await focused();
+  check(f.id === 'play' && f.ring === 'solid 3px', `Tab reaches Play first, ring ${f.ring}`, log);
+  await page.keyboard.press('Tab');
+  f = await focused();
+  check(f.text === 'Português' && f.ring === 'solid 3px', 'Tab reaches the language switch', log);
+  await page.keyboard.press('Shift+Tab');
+  check((await press('Enter', '/api/guest')) === 201, 'Enter on Play creates the character', log);
+  await page.locator('#game').waitFor();
+  check((await focused()).id === 'scene-title', 'focus moves to the zone heading', log);
+
+  // Walk the whole game screen with Tab and record every control that gets focus.
+  const seen = new Map();
+  for (let i = 0; i < 60; i++) {
+    await page.keyboard.press('Tab');
+    const now = await focused();
+    if (now.key || now.id) seen.set(now.key || now.id, now.ring);
+  }
+  const buttons = await page.evaluate(() =>
+    [...document.querySelectorAll('#game button')]
+      .filter((b) => b.offsetParent !== null)
+      .map((b) => b.dataset.key || b.id || b.textContent.trim()),
+  );
+  const missed = buttons.filter((b) => !seen.has(b));
+  check(
+    missed.length === 0,
+    `Tab reaches all ${buttons.length} buttons (missed: ${missed.join(', ') || 'none'})`,
+    log,
+  );
+  const noRing = [...seen].filter(([, ring]) => ring !== 'solid 3px').map(([k]) => k);
+  check(
+    noRing.length === 0,
+    `every focused control shows a 3 px ring (without: ${noRing.join(', ') || 'none'})`,
+    log,
+  );
+
+  await page.locator('[data-key="zone:meadow"]').focus();
+  check((await press('Enter', '/api/zone')) === 200, 'Enter on a zone button moves there', log);
+  check(
+    (await focused()).key === 'zone:meadow',
+    'focus stays on the zone button after the update',
+    log,
+  );
+  await waitForFrame(frames, (m) => m.t === 'welcome' && m.zone === 'meadow', page);
+  await page.locator('[data-key="emote:wave"]').focus();
+  await page.keyboard.press('Space');
+  await page.waitForTimeout(300);
+  check(
+    frames.sent.includes('{"t":"emote","id":"wave"}'),
+    'Space on an emote button sends it',
+    log,
+  );
+  check((await focused()).key === 'emote:wave', 'focus stays on the emote button', log);
+  await page.locator('[data-key="shop:oak_club"]').focus();
+  check((await press('Enter', '/api/buy')) === 403, 'Enter on Buy without gold answers 403', log);
+  check(
+    (await page.locator('#status').textContent()).includes('Not enough gold'),
+    'the refusal is announced in the status line',
+    log,
+  );
+  check((await focused()).key === 'shop:oak_club', 'focus stays on the Buy button', log);
+  await context.close();
+}
+
 const browser = await chromium.launch({ executablePath });
 const results = {};
 let failed = false;
@@ -343,6 +438,16 @@ for (const lang of ['pt', 'en']) {
     }
     console.log(`== ${tag}\n${log.join('\n')}`);
   }
+}
+{
+  const log = (results['keyboard-en-1280'] = []);
+  try {
+    await keyboard(browser, log);
+  } catch (error) {
+    failed = true;
+    if (!log.at(-1)?.startsWith('FAIL')) log.push(`FAIL ${error.message}`);
+  }
+  console.log(`== keyboard-en-1280\n${log.join('\n')}`);
 }
 await browser.close();
 writeFileSync(join(out, 'e2e.json'), JSON.stringify(results, null, 2));

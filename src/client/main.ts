@@ -54,14 +54,28 @@ function text(id: string, value: string): void {
   $(id).textContent = value;
 }
 
-function button(label: string, onClick: () => void, extra: Partial<HTMLButtonElement> = {}) {
+/** A button rebuilt on each render; `key` lets keepFocus find it again. */
+function button(
+  label: string,
+  onClick: () => void,
+  key: string,
+  extra: Partial<HTMLButtonElement> = {},
+) {
   const b = document.createElement('button');
   b.type = 'button';
   b.className = 'button';
   b.textContent = label;
+  b.dataset['key'] = key;
   Object.assign(b, extra);
   b.addEventListener('click', onClick);
   return b;
+}
+
+/** Runs a render that replaces buttons and puts keyboard focus back on the same button. */
+function keepFocus(render: () => void): void {
+  const key = (document.activeElement as HTMLElement | null)?.dataset['key'];
+  render();
+  if (key) document.querySelector<HTMLElement>(`[data-key="${CSS.escape(key)}"]`)?.focus();
 }
 
 function renderStatic(): void {
@@ -91,6 +105,10 @@ function renderStatic(): void {
 }
 
 function renderGame(): void {
+  keepFocus(renderGameNow);
+}
+
+function renderGameNow(): void {
   if (!state) return;
   const st = state;
   text('who', `${st.name} · ${s.level} ${st.level}`);
@@ -119,9 +137,12 @@ function renderGame(): void {
   const zones = $('zones');
   zones.replaceChildren(
     ...ZONE_IDS.map((zone) =>
-      button(`${s.zones[zone] ?? zone} (${s.zoneHint[zone] ?? ''})`, () => void changeZone(zone), {
-        ariaPressed: String(zone === st.zone),
-      }),
+      button(
+        `${s.zones[zone] ?? zone} (${s.zoneHint[zone] ?? ''})`,
+        () => void changeZone(zone),
+        `zone:${zone}`,
+        { ariaPressed: String(zone === st.zone) },
+      ),
     ),
   );
 
@@ -140,9 +161,13 @@ function renderGame(): void {
           const equipped = slot !== undefined && st[slot] === id;
           li.append(
             label,
-            button(equipped ? s.unequip : s.equip, () => {
-              if (slot) void equip(slot, equipped ? null : id);
-            }),
+            button(
+              equipped ? s.unequip : s.equip,
+              () => {
+                if (slot) void equip(slot, equipped ? null : id);
+              },
+              `bag:${id}`,
+            ),
           );
           return li;
         })),
@@ -169,7 +194,7 @@ function renderShop(itemName: (id: string) => string, st: GameState): void {
       label.textContent = `${itemName(id)} (${bonusText(id)})${owned ? ` ×${owned}` : ''}`;
       li.append(
         label,
-        button(s.buy(price), () => void buy(id), {
+        button(s.buy(price), () => void buy(id), `shop:${id}`, {
           ...(st.gold < price ? { ariaDisabled: 'true' } : {}),
         }),
       );
@@ -218,10 +243,14 @@ function renderChannel(): void {
 }
 
 function renderEmoteBar(): void {
+  keepFocus(renderEmoteBarNow);
+}
+
+function renderEmoteBarNow(): void {
   const locked = Date.now() < emoteLockedUntil;
   $('emote-bar').replaceChildren(
     ...EMOTES.map((id) =>
-      button(EMOJI[id] ?? s.emoteNames[id], () => sendEmote(id), {
+      button(EMOJI[id] ?? s.emoteNames[id], () => sendEmote(id), `emote:${id}`, {
         ariaLabel: s.emoteNames[id],
         title: s.emoteNames[id],
         ...(locked ? { ariaDisabled: 'true' } : {}),
@@ -256,6 +285,7 @@ async function play(): Promise<void> {
     const { state: next } = await api<StateResponse>('/api/guest', {});
     $('start').hidden = true;
     $('game').hidden = false;
+    $('scene-title').focus(); // the Play button is gone: keep keyboard focus in the game
     scene ??= new Scene($<HTMLCanvasElement>('canvas'));
     scene.setZone(next.zone);
     scene.start();
