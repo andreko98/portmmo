@@ -25,6 +25,22 @@ the D1 migrations to the local database in `.wrangler/state`, and starts `wrangl
 dev config (`wrangler.dev.jsonc`) on `http://127.0.0.1:8790` (inspector port 8791). It refuses to
 start if either port is busy and writes the process ID to `.wrangler/serve-8790.json`.
 
+### Other ports
+
+Every script takes the port (`launch`, `stop`, `doctor`) or the base URL (`e2e`, `budget`,
+`prod-check`). For example, on 8792 with inspector port 8793:
+
+```sh
+npm run launch -- --port 8792 --inspector-port 8793 --var GUEST_LIMIT_PER_IP_HOUR:1000
+npm run doctor -- --port 8792
+CHROME_PATH=<chrome.exe> npm run e2e -- --base http://127.0.0.1:8792
+npm run budget -- --base http://127.0.0.1:8792
+npm run stop -- --port 8792
+```
+
+`launch` then writes `.wrangler/serve-8792.json`, which `stop --port 8792` uses. To run two servers
+at the same time, give each its own database folder with `--state <folder>`.
+
 ## Doctor
 
 ```sh
