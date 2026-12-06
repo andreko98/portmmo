@@ -74,6 +74,49 @@ describe('guest sessions', () => {
     }
   });
 
+  it('every malformed cookie form answers 401, never 5xx, on every session route', async () => {
+    const { cookie } = await newGuest();
+    const [, , id, issued, mac] = cookie.split('.') as [string, string, string, string, string];
+    const v = (...parts: string[]) => `__Host-pm=${parts.join('.')}`;
+    const headers = {
+      macOneChar: v('v1', 'k2', id, issued, 'a'),
+      macFiveChars: v('v1', 'k2', id, issued, 'abcde'),
+      macPadded: v('v1', 'k2', id, issued, `${mac}=`),
+      macHuge: v('v1', 'k2', id, issued, 'A'.repeat(20_000)),
+      macTruncated: v('v1', 'k2', id, issued, mac.slice(0, 10)),
+      macEmpty: v('v1', 'k2', id, issued, ''),
+      issuedEmpty: v('v1', 'k2', id, '', mac),
+      issuedText: v('v1', 'k2', id, 'soon', mac),
+      issuedNegative: v('v1', 'k2', id, '-1', mac),
+      issuedHuge: v('v1', 'k2', id, '9'.repeat(40), mac),
+      idUpper: v('v1', 'k2', id.toUpperCase(), issued, mac),
+      idShort: v('v1', 'k2', id.slice(1), issued, mac),
+      kidEmpty: v('v1', '', id, issued, mac),
+      kidProto: v('v1', '__proto__', id, issued, mac),
+      kidUnknownDev: v('v1', 'dev', id, issued, 'a'),
+      version2: v('v2', 'k2', id, issued, mac),
+      extraPart: v('v1', 'k2', id, issued, mac, 'x'),
+      fewParts: v('v1', 'k2', id),
+      unicode: v('v1', 'k2', 'ü'.repeat(32), issued, mac),
+      percentDots: `__Host-pm=${cookie.replace(/\./g, '%2E')}`,
+      nameOnly: '__Host-pm',
+      emptyValue: '__Host-pm=',
+      noise: '; ; =; __Host-pm=..;',
+      reviserProbe: '__Host-pm=v1.dev.00000000000000000000000000000000.1234567890.a',
+    };
+    for (const [name, Cookie] of Object.entries(headers)) {
+      for (const [path, call] of [
+        ['/api/me', {}],
+        ['/api/claim', { body: {} }],
+        ['/api/ws', { headers: { Upgrade: 'websocket' } }],
+      ] as const) {
+        const response = await prod(path, { ...call, headers: { ...call.headers, Cookie } });
+        expect(response.status, `${name} ${path}`).toBe(401);
+        expect(await response.json(), `${name} ${path}`).toEqual({ error: 'no_session' });
+      }
+    }
+  });
+
   it('key rotation: an older listed key still works and is re-signed; a retired key does not', async () => {
     const { cookie } = await newGuest();
     const id = cookie.split('.')[2]!;
