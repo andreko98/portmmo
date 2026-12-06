@@ -318,7 +318,8 @@ describe('old channel failing during a zone change', () => {
 });
 
 // Message flood (fix round 2, G1): after a short burst over the 1-per-3 s rate the channel closes the
-// socket with 4003, and the character cannot join any channel for a while (D1 blocked_until).
+// socket with 4003, the character cannot join any channel for a while (D1 blocked_until), and the
+// channel object resets, so nothing more from that socket is delivered.
 describe('message flood', () => {
   const guestId = (p: Player) => p.cookie.split('.')[2]!;
   const blockedUntil = async (p: Player) =>
@@ -395,7 +396,7 @@ describe('message flood', () => {
     return handled;
   };
 
-  it('after the cut nothing is answered or broadcast; messages queued before it still arrive', async () => {
+  it('messages queued before the cut are dropped by the reset, not delivered', async () => {
     const a = await join('meadow');
     const b = await join('meadow');
     const handled = await countHandled('meadow', a.welcome.ch, async () => {
@@ -403,8 +404,19 @@ describe('message flood', () => {
       expect(await until(() => a.client.closed)).toBe(true);
     });
     console.log(`flood-queued ${JSON.stringify({ sent: 3000, handled })}`);
-    expect(a.client.of('emote').length + a.client.of('error').length).toBe(6);
-    expect(b.client.of('emote')).toHaveLength(1);
+    expect(handled).toBeLessThan(50); // without the reset: 3000 of 3000 (measured)
+    expect(a.client.of('emote').length + a.client.of('error').length).toBeLessThanOrEqual(6);
+    expect(b.client.of('emote').length).toBeLessThanOrEqual(1);
+  });
+
+  it('the other players in that channel are disconnected and can join again at once', async () => {
+    const a = await join('meadow');
+    const b = await join('meadow');
+    for (let i = 0; i < 50; i++) a.client.send({ t: 'emote', id: 'wave' });
+    expect(await until(() => b.client.closed)).toBe(true);
+    const back = await connect(b.cookie, b.name);
+    expect(back.welcome).toMatchObject({ zone: 'meadow', ch: a.welcome.ch });
+    expect(names(back)).toEqual([b.name]);
   });
 
   it('a sender that keeps sending one message at a time is cut off after the burst', async () => {

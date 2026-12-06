@@ -62,6 +62,7 @@ guests. To run the flow more than once an hour, launch with a higher local limit
 | Health                         | `npm run doctor`                                                                                                      |
 | Browser flow (PT/EN, 1280/390) | `CHROME_PATH=<chrome.exe> npm run e2e` (Chrome or Chrome for Testing; uses `playwright-core`)                         |
 | Budget per player-day          | `npm run budget` (about 3 min; rewrites `docs/budget.md`, raw numbers in `artifacts/budget.json`)                     |
+| Message flood over real TCP    | `node scripts/flood-check.mjs` (a client that ignores the close frame; 6 `ok` lines, exit 0)                          |
 | By hand                        | Open `http://127.0.0.1:8790/?dev=1` (add `&lang=en` for English); the test clock panel appears only on the dev server |
 
 ### Production config over HTTP

@@ -6,6 +6,9 @@
 // player sent an emote less than 3 s before leaving, so that reconnecting cannot skip the rate limit.
 // A socket that sends more than a short burst over the rate is closed (4003), and the character's
 // blocked_until is written to D1 once, so the lobby refuses its joins without calling any channel.
+// Then the object resets itself: a client that ignores the close frame would otherwise keep a
+// half-open socket whose every message is still delivered (and billed). The other players in the
+// channel reconnect.
 import { DurableObject } from 'cloudflare:workers';
 import type { PublicPlayer } from '../shared/api';
 import { EMOTES } from '../shared/content';
@@ -192,6 +195,8 @@ export class ZoneChannel extends DurableObject<Env> {
     } catch (error) {
       console.error('could not record the flood block', error);
     }
+    // Ends every socket of this object, including a half-open one (measured: docs/budget.md).
+    this.ctx.abort('a socket sent too many messages');
   }
 
   private leave(ws: WebSocket): void {
