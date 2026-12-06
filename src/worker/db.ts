@@ -73,11 +73,24 @@ export class Db {
     await this.run('UPDATE characters SET channel = ? WHERE id = ?', channel, id);
   }
 
-  /** Writes the whole row if nobody changed it since it was read (optimistic concurrency). */
-  async saveCharacter(row: CharacterRow): Promise<boolean> {
+  /** Puts back a channel record that a zone change cleared, unless a join recorded a new one since. */
+  async restoreChannel(id: string, channel: string): Promise<void> {
+    await this.run(
+      'UPDATE characters SET channel = ? WHERE id = ? AND channel IS NULL',
+      channel,
+      id,
+    );
+  }
+
+  /**
+   * Writes the whole row if nobody changed it since it was read (optimistic concurrency). With
+   * `forgetChannel` (zone change) the same UPDATE also clears the channel record.
+   */
+  async saveCharacter(row: CharacterRow, forgetChannel = false): Promise<boolean> {
     const changed = await this.run(
       `UPDATE characters SET level = ?, xp = ?, gold = ?, zone = ?, window_start = ?,
          last_claim_at = ?, weapon = ?, armor = ?, inventory = ?, change_tat = ?, rev = rev + 1
+         ${forgetChannel ? ', channel = NULL' : ''}
        WHERE id = ? AND rev = ?`,
       row.level,
       row.xp,

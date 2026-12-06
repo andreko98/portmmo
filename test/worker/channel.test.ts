@@ -3,8 +3,8 @@ import { evictDurableObject, runInDurableObject } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { afterEach, describe, expect, it } from 'vitest';
 import { MESSAGE_BURST, type ZoneChannel } from '../../src/worker/channel';
-import { prod, TestClock } from './helpers';
-import { channel, closeAll, connect, join, openSockets, sleep, type Player } from './ws';
+import { newGuest, prod, TestClock } from './helpers';
+import { channel, closeAll, connect, join, openSockets, sleep, WsClient, type Player } from './ws';
 
 afterEach(closeAll);
 
@@ -222,6 +222,99 @@ describe('zone change', () => {
     expect(await b.client.next((m) => m.t === 'leave')).toEqual({ t: 'leave', pid: a.welcome.you });
     expect(await until(() => a.client.closed)).toBe(true);
     expect(await openSockets('meadow', a.welcome.ch)).toBe(1);
+  });
+});
+
+// Cost of a zone change (P0): the zone change drops the old channel and forgets it, so the next join
+// does not drop it a second time. Counted with the usage counters the test clock reports.
+describe('zone change cost', () => {
+  type Usage = { d1RowsRead: number; d1RowsWritten: number; doRequests: number };
+  const zoneChange = async (clock: TestClock, cookie: string, zone: string) => {
+    const response = await clock.fetch('/api/zone', { cookie, body: { zone } });
+    expect(response.status).toBe(200);
+    return JSON.parse(response.headers.get('x-portmmo-usage')!) as Usage;
+  };
+  const clockJoin = async (clock: TestClock, cookie: string) => {
+    const response = await clock.fetch('/api/ws', { cookie, headers: { Upgrade: 'websocket' } });
+    expect(response.status).toBe(101);
+    const client = new WsClient(response.webSocket!);
+    const welcome = await client.next((m) => m.t === 'welcome');
+    return { client, usage: welcome['usage'] as Usage };
+  };
+  const storedChannel = async (cookie: string) =>
+    (await env.DB.prepare('SELECT channel FROM characters WHERE id = ?')
+      .bind(cookie.split('.')[2])
+      .first<{ channel: string | null }>())!.channel;
+
+  it('a zone change and the next join cost 2 Durable Object requests, not 3', async () => {
+    const clock = new TestClock();
+    const { cookie } = await newGuest(clock.fetch);
+    await zoneChange(clock, cookie, 'meadow');
+    const first = await clockJoin(clock, cookie);
+    expect(await storedChannel(cookie)).toBe('meadow:1');
+
+    const moved = await zoneChange(clock, cookie, 'town');
+    const cleared = await storedChannel(cookie);
+    const second = await clockJoin(clock, cookie);
+    console.log(`zone-change-cost ${JSON.stringify({ moved, join: second.usage })}`);
+    // Zone change: the drop and the save. Join: the join only, no second drop.
+    expect({ zoneChange: moved.doRequests, join: second.usage.doRequests }).toEqual({
+      zoneChange: 1,
+      join: 1,
+    });
+    expect(moved.d1RowsWritten).toBe(1); // no extra write: cleared in the zone change's UPDATE
+    expect(cleared).toBeNull();
+    first.client.close();
+    second.client.close();
+  });
+
+  it('right after an emote, the record stays so the next join carries the emote time', async () => {
+    const clock = new TestClock();
+    const { cookie } = await newGuest(clock.fetch);
+    await zoneChange(clock, cookie, 'meadow');
+    const first = await clockJoin(clock, cookie);
+    first.client.send({ t: 'emote', id: 'wave' });
+    await first.client.next((m) => m.t === 'emote');
+    const moved = await zoneChange(clock, cookie, 'town');
+    expect(moved).toMatchObject({ doRequests: 1, d1RowsWritten: 2 }); // the save and the restore
+    expect(await storedChannel(cookie)).toBe('meadow:1');
+    const second = await clockJoin(clock, cookie);
+    expect(second.usage).toMatchObject({ doRequests: 2 }); // drop (carries the time) + join
+    second.client.send({ t: 'emote', id: 'wave' });
+    expect(await second.client.next((m) => m.t === 'error' || m.t === 'emote')).toMatchObject({
+      t: 'error',
+      code: 'rate_limited',
+    });
+    first.client.close();
+    second.client.close();
+  });
+
+  it('when the drop fails, the channel stays recorded and the next join drops it again', async () => {
+    const clock = new TestClock();
+    const { cookie } = await newGuest(clock.fetch);
+    await zoneChange(clock, cookie, 'meadow');
+    const first = await clockJoin(clock, cookie);
+    let original: unknown;
+    await runInDurableObject(channel('meadow', 1), (instance) => {
+      const proto = Object.getPrototypeOf(instance) as { drop: unknown };
+      original = proto.drop;
+      proto.drop = () => {
+        throw new Error('injected drop failure');
+      };
+    });
+    try {
+      await zoneChange(clock, cookie, 'town');
+      expect(await storedChannel(cookie)).toBe('meadow:1');
+      const second = await clockJoin(clock, cookie); // the lobby's drop fails too; the join works
+      expect(second.usage).toMatchObject({ doRequests: 2 });
+      expect(await storedChannel(cookie)).toBe('town:1');
+      second.client.close();
+    } finally {
+      await runInDurableObject(channel('meadow', 1), (instance) => {
+        (Object.getPrototypeOf(instance) as { drop: unknown }).drop = original;
+      });
+    }
+    first.client.close();
   });
 });
 

@@ -1,5 +1,6 @@
 import { ITEMS, SHOP, ZONES } from '../shared/content';
 import { MAX_STACK } from '../shared/progress';
+import { EMOTE_COOLDOWN_MS } from './channel';
 import { Db, type CharacterRow } from './db';
 import {
   cooldownLeft,
@@ -253,21 +254,30 @@ async function changeZone(c: Context, row: CharacterRow): Promise<Response> {
   if (settled.row.level < minLevel) return fail(403, 'level_too_low', { minLevel });
   const next = changeBudget({ ...settled.row, zone }, now);
   if (next instanceof Response) return next;
-  if (!(await c.db.saveCharacter(next))) return fail(409, 'conflict');
+  // The channel record is cleared in the same write, so the next join does not drop it again.
+  if (!(await c.db.saveCharacter(next, true))) return fail(409, 'conflict');
   await leaveOldChannel(c, row);
   return json({ claim: settled.claim, state: publicState(next, now) });
 }
 
-/** After a zone change the character must not stay present in its old zone's channel. */
+/**
+ * After a zone change the character must not stay present in its old zone's channel. The save
+ * cleared the channel record; it is put back (1 more write) only when the next join must still ask
+ * the old channel: the drop failed, or the player sent an emote there less than 3 s ago, whose time
+ * the join's drop carries to the new channel so the emote limit holds.
+ */
 async function leaveOldChannel(c: Context, row: CharacterRow): Promise<void> {
   if (!row.channel) return;
   c.db.usage.doRequests += 1;
+  let askAgain: boolean;
   try {
-    await c.env.CHANNEL.get(c.env.CHANNEL.idFromName(row.channel)).drop(row.id);
+    const lastEmoteAt = await c.env.CHANNEL.get(c.env.CHANNEL.idFromName(row.channel)).drop(row.id);
+    askAgain = Date.now() - lastEmoteAt < EMOTE_COOLDOWN_MS;
   } catch (error) {
-    // The zone change is saved; the next channel join removes the old socket instead.
     console.error('could not remove the character from its old channel', error);
+    askAgain = true;
   }
+  if (askAgain) await c.db.restoreChannel(row.id, row.channel);
 }
 
 /** Buys one item from the fixed shop list. Price and count come from the server, never the body. */
