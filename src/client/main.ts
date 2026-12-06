@@ -12,7 +12,7 @@ import { EMOTES, ITEMS, SHOP, ZONE_IDS, type EmoteId } from '../shared/content';
 import { computeProgress } from '../shared/progress';
 import { api, ApiError } from './api';
 import { EMOJI, emoteText, STRINGS, type Lang, type Strings } from './i18n';
-import { Scene } from './scene';
+import { Scene, type SceneEvent } from './scene';
 
 const EMOTE_LOCK_MS = 3000;
 const params = new URLSearchParams(location.search);
@@ -525,6 +525,16 @@ async function setUpDevClock(): Promise<void> {
   try {
     await api('/api/dev/clock');
     $('dev').hidden = false;
+    // e2e hook, dev server only (the route above does not exist in production): a read-only log of
+    // the cosmetic fights and a copy of the scene's positions. Nothing in it changes the game.
+    const events: SceneEvent[] = [];
+    if (scene) scene.onEvent = (event) => events.push(event);
+    Object.defineProperty(window, 'portmmoTest', {
+      value: Object.freeze({
+        events: () => structuredClone(events),
+        scene: () => scene?.debug(),
+      }),
+    });
   } catch {
     // production: the route does not exist
   }

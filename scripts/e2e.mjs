@@ -6,9 +6,9 @@
 // the other players, and a real loss is still reported.
 // Screenshots and a JSON log go to artifacts/e2e.
 //
-//   CHROME_PATH=<chrome.exe> node scripts/e2e.mjs [--base http://127.0.0.1:8790] [--only reset|layout]
-/* global document, getComputedStyle, window, MutationObserver, innerWidth, innerHeight -- used inside page.evaluate
-   callbacks, which run in the page */
+//   CHROME_PATH=<chrome.exe> node scripts/e2e.mjs [--base http://127.0.0.1:8790] [--only reset|layout|hunt]
+/* global document, getComputedStyle, window, MutationObserver, innerWidth, innerHeight,
+   requestAnimationFrame -- used inside page.evaluate callbacks, which run in the page */
 import { randomBytes } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
@@ -19,7 +19,8 @@ import { chromium } from 'playwright-core';
 const { values } = parseArgs({
   options: {
     base: { type: 'string', default: 'http://127.0.0.1:8790' },
-    // `reset`: only the channel reset and connection loss cases; `layout`: only the no-scroll case.
+    // `reset`: only the channel reset and connection loss cases; `layout`: only the no-scroll case;
+    // `hunt`: only the cosmetic hunting cases (P2).
     only: { type: 'string', default: 'all' },
   },
 });
@@ -905,6 +906,269 @@ async function outage(browser, lang, log) {
   }
 }
 
+// ---------------------------------------------------------------- hunting (P2, cosmetic)
+
+/** Same walkable area and respawn rules as src/client/scene.ts (GROUND, RESPAWN_MIN_DISTANCE...). */
+const GROUND = { x0: 60, x1: 740, y0: 205, y1: 340 };
+const RESPAWN_MIN_DISTANCE = 150;
+const PLAYER_CLEARANCE = 40;
+/**
+ * Expected time per kill in the meadow at level 1 without gear, from the shared formula
+ * (src/shared/progress.ts fightPlan): search 6000 + ceil(12 hp / 4 atk) = 3 hits x 2000 + rest
+ * ceil(3 hits x (3 atk - 1 def) / 2 hp/s) = 3000 ms.
+ */
+const MEADOW_L1_KILL_MS = 6000 + 3 * 2000 + 3000;
+
+/** A browser player in the meadow (dev server, so the read-only scene hook exists). */
+async function hunter(browser, lang, options = {}) {
+  const context = await browser.newContext({
+    viewport: options.viewport ?? { width: 1280, height: 720 },
+    reducedMotion: options.reducedMotion ?? 'no-preference',
+    extraHTTPHeaders: { 'CF-Connecting-IP': randomIp() },
+  });
+  const page = await context.newPage();
+  const errors = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  const requests = [];
+  const sent = [];
+  page.on('request', (r) => requests.push(r.url()));
+  page.on('websocket', (ws) => ws.on('framesent', (f) => sent.push(String(f.payload))));
+  await page.goto(`${base}/?dev=1&lang=${lang}`, { waitUntil: 'networkidle' });
+  await page.getByRole('button', { name: TEXT[lang].play, exact: true }).click();
+  await page.locator('#dev').waitFor(); // the hook is installed with the dev clock
+  await page.locator('#tab-zones').click();
+  await page.getByRole('button', { name: new RegExp(ZONE[lang]) }).click();
+  await page.locator('#scene-title', { hasText: ZONE[lang] }).waitFor();
+  await page.locator('#channel', { hasText: '·' }).waitFor();
+  const scene = () => page.evaluate(() => window.portmmoTest.scene());
+  const events = () => page.evaluate(() => window.portmmoTest.events());
+  return { context, page, errors, requests, sent, scene, events };
+}
+
+const kills = (events, pid) => events.filter((e) => e.t === 'death' && (!pid || e.pid === pid));
+
+/**
+ * The own character and two other players hunt in the meadow for 60 s: attacks, deaths and respawns
+ * follow the formula's pace and the respawn rules, nothing is sent, and town stops the fights.
+ */
+async function hunt(browser, lang, log) {
+  const h = await hunter(browser, lang);
+  const others = [await rawPlayer('meadow'), await rawPlayer('meadow')];
+  try {
+    await until(async () => (await h.scene()).actors.length === 3, 5000, 'three characters');
+    const start = await h.scene();
+    const self = start.actors.find((a) => a.self).pid;
+    const before = {
+      requests: h.requests.length,
+      sent: h.sent.length,
+      events: (await h.events()).length,
+    };
+    await sleep(60_000);
+    const extra = h.requests.slice(before.requests);
+    check(
+      extra.length === 0 && h.sent.length === before.sent,
+      `60 s of hunting: ${extra.length} HTTP requests, ${h.sent.length - before.sent} WebSocket messages sent`,
+      log,
+    );
+    const events = (await h.events()).slice(before.events);
+    const own = kills(events, self);
+    const gaps = own.slice(1).map((e, i) => e.at - own[i].at);
+    const mean = gaps.reduce((a, b) => a + b, 0) / Math.max(1, gaps.length);
+    check(
+      own.length >= 3 && Math.abs(mean - MEADOW_L1_KILL_MS) <= 1500,
+      `own character: ${own.length} kills in 60 s, one every ${Math.round(mean)} ms (formula: ${MEADOW_L1_KILL_MS} ms per kill, cosmetic)`,
+      log,
+    );
+    // The swings of each fight: the 5 s before the kill (a respawned monster keeps its id).
+    const hitsPerKill = own.map(
+      (d) =>
+        events.filter(
+          (e) =>
+            e.t === 'attack' &&
+            e.monster === d.monster &&
+            e.pid === self &&
+            e.at > d.at - 5000 &&
+            e.at <= d.at,
+        ).length,
+    );
+    check(
+      hitsPerKill.every((n) => n === 3),
+      `each kill took 3 swings (12 hp / 4 attack): ${JSON.stringify(hitsPerKill)}`,
+      log,
+    );
+    const byOthers = others.map((o) => kills(events, o.pid).length);
+    check(
+      byOthers.every((n) => n >= 2),
+      `the two other players fight on this screen too: ${byOthers.join(' and ')} kills`,
+      log,
+    );
+    const respawns = events.filter((e) => e.t === 'respawn');
+    const bad = respawns.filter(
+      (r) =>
+        Math.hypot(r.x - r.from.x, r.y - r.from.y) < RESPAWN_MIN_DISTANCE ||
+        r.x < GROUND.x0 ||
+        r.x > GROUND.x1 ||
+        r.y < GROUND.y0 ||
+        r.y > GROUND.y1 ||
+        r.nearestPlayer < PLAYER_CLEARANCE,
+    );
+    const moved = respawns.map((r) => Math.round(Math.hypot(r.x - r.from.x, r.y - r.from.y)));
+    check(
+      respawns.length >= kills(events).length - 3 && bad.length === 0,
+      `${respawns.length} respawns, each at least ${RESPAWN_MIN_DISTANCE} away (min ${Math.min(...moved)}), on the ground, at least ${PLAYER_CLEARANCE} from every player (min ${Math.round(Math.min(...respawns.map((r) => r.nearestPlayer)))})`,
+      log,
+    );
+    const end = await h.scene();
+    check(
+      end.critters.length === start.critters.length,
+      `monsters on screen stay constant: ${start.critters.length} -> ${end.critters.length}`,
+      log,
+    );
+    await h.page.screenshot({ path: join(out, `hunt-${lang}.png`) });
+    await h.page.locator('#tab-zones').click();
+    await h.page.getByRole('button', { name: new RegExp(lang === 'pt' ? 'Vila' : 'Town') }).click();
+    await h.page.locator('#scene-title', { hasText: lang === 'pt' ? 'Vila' : 'Town' }).waitFor();
+    const inTown = (await h.events()).length;
+    await sleep(5000);
+    const town = await h.scene();
+    const townEvents = (await h.events()).slice(inTown);
+    check(
+      town.critters.length === 0 &&
+        townEvents.length === 0 &&
+        town.actors.every((a) => a.phase === 'idle'),
+      `town: no monsters, no fights in 5 s, everyone resting (${town.actors.map((a) => a.phase).join(', ')})`,
+      log,
+    );
+    check(h.errors.length === 0, `no page errors (${h.errors.join(' | ')})`, log);
+  } finally {
+    for (const o of others) o.ws.close();
+    await h.context.close();
+  }
+}
+
+/** prefers-reduced-motion: nobody walks or swings; fights still show (ring, sword mark), kills still happen. */
+async function reduced(browser, lang, log) {
+  const h = await hunter(browser, lang, {
+    viewport: { width: 390, height: 844 },
+    reducedMotion: 'reduce',
+  });
+  try {
+    const first = await h.scene();
+    check(first.reduced === true, 'the scene sees prefers-reduced-motion: reduce', log);
+    await sleep(12_000);
+    const last = await h.scene();
+    const movedActors = last.actors.filter((a) => {
+      const was = first.actors.find((b) => b.pid === a.pid);
+      return was && (was.x !== a.x || was.y !== a.y);
+    });
+    const events = await h.events();
+    const respawned = new Set(events.filter((e) => e.t === 'respawn').map((e) => e.monster));
+    const movedCritters = last.critters.filter((c) => {
+      const was = first.critters.find((d) => d.id === c.id);
+      return was && !respawned.has(c.id) && (was.x !== c.x || was.y !== c.y);
+    });
+    check(
+      movedActors.length === 0 && movedCritters.length === 0,
+      `12 s: no character and no monster moved (${movedActors.length}, ${movedCritters.length})`,
+      log,
+    );
+    check(
+      kills(events).length >= 1,
+      `the fight still shows without motion: ${events.filter((e) => e.t === 'attack').length} hits and ${kills(events).length} kill(s) (ring under the target, sword mark, monster disappears)`,
+      log,
+    );
+    await h.page.locator('#canvas').screenshot({ path: join(out, `reduced-${lang}.png`) });
+  } finally {
+    await h.context.close();
+  }
+}
+
+/** Frame intervals at 390x844 with 4x CPU throttling and a full channel (40), and the hidden-tab pause. */
+async function perf(browser, log) {
+  const h = await hunter(browser, 'pt', { viewport: { width: 390, height: 844 } });
+  const others = [];
+  try {
+    for (let i = 0; i < 39; i++) others.push(await rawPlayer('meadow'));
+    await until(async () => (await h.scene()).actors.length === 40, 15_000, '40 characters');
+    const cdp = await h.context.newCDPSession(h.page);
+    // Proof that the throttle applies: the same JavaScript work, timed at 1x and at 4x.
+    const work = () =>
+      h.page.evaluate(() => {
+        const t0 = performance.now();
+        let x = 0;
+        for (let i = 0; i < 3e6; i++) x += Math.sqrt(i);
+        return performance.now() - t0 + (x < 0 ? 1 : 0);
+      });
+    const plain = await work();
+    await cdp.send('Emulation.setCPUThrottlingRate', { rate: 4 });
+    const slowed = await work();
+    log.push(`     same work: ${plain.toFixed(1)} ms at 1x, ${slowed.toFixed(1)} ms at 4x`);
+    await sleep(2000);
+    const intervals = await h.page.evaluate(
+      () =>
+        new Promise((done) => {
+          const out = [];
+          let last = performance.now();
+          const end = last + 10_000;
+          const tick = (now) => {
+            out.push(now - last);
+            last = now;
+            if (now < end) requestAnimationFrame(tick);
+            else done(out);
+          };
+          requestAnimationFrame(tick);
+        }),
+    );
+    await cdp.send('Emulation.setCPUThrottlingRate', { rate: 1 });
+    const sorted = intervals.slice(1).sort((a, b) => a - b);
+    const at = (q) => sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))];
+    const scene = await h.scene();
+    check(
+      at(0.95) <= 33 && slowed > plain * 2.5,
+      `390x844, CPU 4x slower, ${scene.actors.length} characters and ${scene.critters.length} monsters: ${sorted.length} frames in 10 s, median ${at(0.5).toFixed(1)} ms, p95 ${at(0.95).toFixed(1)} ms, max ${sorted.at(-1).toFixed(1)} ms`,
+      log,
+    );
+    // Hidden tab. Headless Chrome never reports a page as hidden (measured: neither another tab in
+    // front nor a minimized window changes document.hidden), so the page is told it is hidden the
+    // way a browser does it: document.hidden plus a visibilitychange event. The page's own
+    // animation frames keep running meanwhile, so only the scene's pause can stop its drawing.
+    const setHidden = (value) =>
+      h.page.evaluate((v) => {
+        Object.defineProperty(document, 'hidden', { configurable: true, get: () => v });
+        Object.defineProperty(document, 'visibilityState', {
+          configurable: true,
+          get: () => (v ? 'hidden' : 'visible'),
+        });
+        document.dispatchEvent(new Event('visibilitychange'));
+      }, value);
+    const pageFrames = () =>
+      h.page.evaluate(
+        () =>
+          new Promise((done) => {
+            let n = 0;
+            const end = performance.now() + 1000;
+            const tick = (now) => (n++, now < end ? requestAnimationFrame(tick) : done(n));
+            requestAnimationFrame(tick);
+          }),
+      );
+    await setHidden(true);
+    const f0 = (await h.scene()).frames;
+    const browserFrames = await pageFrames();
+    const f1 = (await h.scene()).frames;
+    await setHidden(false);
+    await sleep(500);
+    const f2 = (await h.scene()).frames;
+    check(
+      f1 - f0 <= 1 && browserFrames > 30 && f2 - f1 > 10,
+      `hidden tab: the scene drew ${f1 - f0} frames in 1 s while the page had ${browserFrames} animation frames, then ${f2 - f1} frames in 0.5 s after it is shown again`,
+      log,
+    );
+  } finally {
+    for (const o of others) o.ws.close();
+    await h.context.close();
+  }
+}
+
 // ---------------------------------------------------------------- layout (P1)
 
 const VIEWPORTS = [
@@ -1064,12 +1328,18 @@ for (const lang of values.only === 'all' ? ['pt', 'en'] : []) {
     console.log(`== ${tag}\n${log.join('\n')}`);
   }
 }
+const huntCases = [
+  ['hunt-pt', (b, log) => hunt(b, 'pt', log)],
+  ['reduced-en', (b, log) => reduced(b, 'en', log)],
+  ['perf-390', (b, log) => perf(b, log)],
+];
 const cases = [
   ...(values.only === 'all' ? [['keyboard-en-1280', keyboard]] : []),
-  ...(values.only === 'reset'
-    ? []
-    : ['pt', 'en'].map((lang) => [`layout-${lang}`, (b, log) => layout(b, lang, log)])),
-  ...(values.only === 'layout'
+  ...(values.only === 'all' || values.only === 'hunt' ? huntCases : []),
+  ...(values.only === 'all' || values.only === 'layout'
+    ? ['pt', 'en'].map((lang) => [`layout-${lang}`, (b, log) => layout(b, lang, log)])
+    : []),
+  ...(values.only !== 'all' && values.only !== 'reset'
     ? []
     : ['pt', 'en'].flatMap((lang) => [
         [`reset-${lang}`, (b, log) => reset(b, lang, log)],
