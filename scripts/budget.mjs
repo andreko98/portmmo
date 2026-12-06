@@ -317,6 +317,24 @@ async function unitCosts(player) {
       await player.close();
     }),
   );
+  // P3: a saved gear change is shown to the character's channel (one Durable Object request). The
+  // connection around it is set up on a throwaway meter, so it counts in no player-day.
+  const dayMeter = player.meter;
+  player.meter = newMeter();
+  await player.open();
+  const { body } = await player.api('GET', '/api/me', undefined, { count: false });
+  const vest = body.state.armor === 'quilted_vest' ? null : 'quilted_vest';
+  units.push(
+    await measure(
+      'Gear change while connected (equip or unequip; the channel shows it)',
+      async () => {
+        const r = await player.api('POST', '/api/equip', { slot: 'armor', item: vest });
+        if (r.status !== 200) throw new Error(`equip -> ${r.status}`);
+      },
+    ),
+  );
+  await player.close();
+  player.meter = dayMeter;
   return units;
 }
 
@@ -518,7 +536,8 @@ headroom.
 - Every visit: Play (\`POST /api/guest\`), channel connection, claim, emotes, leave.
 - ${w.reconnectsPerVisit} reconnect per visit (a network blip: close + new upgrade), ${w.mistakenClaimsPerDay}
   mistaken second claim per day (refused with 429), ${w.gearChangesPerDay} gear change and
-  ${w.purchasesPerDay} shop purchase per day.
+  ${w.purchasesPerDay} shop purchase per day. A gear change made while connected also tells the
+  character's channel (1 Durable Object request), so the others see the new look.
 - The first day also creates the character and moves it from town to the meadow.
 - ${w.players} players played at the same time in the same channel, so the counts include presence
   and emote broadcasts to others (outgoing messages, which are free).
@@ -611,7 +630,7 @@ socket attachments).
 - **Confirm after the first day online:** compare the Durable Objects duration metric in the
   Cloudflare dashboard with ${fmt(duration.perPlayer)} GB-s per player-day.
 
-## Failure paths and reconnects (measured, local; one each)
+## Unit costs: failure paths, reconnects, a gear change (measured, local; one each)
 
 ${table(
   ['Event', 'Worker requests', 'D1 read', 'D1 written', 'DO fetches', 'Incoming messages'],

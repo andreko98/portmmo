@@ -22,7 +22,8 @@ headroom.
 - Every visit: Play (`POST /api/guest`), channel connection, claim, emotes, leave.
 - 1 reconnect per visit (a network blip: close + new upgrade), 1
   mistaken second claim per day (refused with 429), 1 gear change and
-  1 shop purchase per day.
+  1 shop purchase per day. A gear change made while connected also tells the
+  character's channel (1 Durable Object request), so the others see the new look.
 - The first day also creates the character and moves it from town to the meadow.
 - 3 players played at the same time in the same channel, so the counts include presence
   and emote broadcasts to others (outgoing messages, which are free).
@@ -40,12 +41,12 @@ New player (first day): `GET /api/ws 101` ×11, `POST /api/buy 200` ×1, `POST /
 | Worker requests (API + WebSocket upgrades)                           | 23               | 24                     |
 | D1 rows read                                                         | 30               | 36                     |
 | D1 rows written                                                      | 7                | 15                     |
-| Durable Object requests (lobby upgrades, drops from the old channel) | 10               | 12                     |
+| Durable Object requests (lobby upgrades, drops from the old channel) | 11               | 13                     |
 | Incoming WebSocket messages (emotes + closes)                        | 30               | 31                     |
-| Outgoing WebSocket messages received (free)                          | 80               | 76                     |
-| Durable Object SQL rows read (upper bound)                           | 10               | 12                     |
+| Outgoing WebSocket messages received (free)                          | 78               | 83                     |
+| Durable Object SQL rows read (upper bound)                           | 11               | 13                     |
 | Durable Object SQL rows written                                      | 0                | 0                      |
-| Durable Object events (wake-ups, for the duration model)             | 40               | 43                     |
+| Durable Object events (wake-ups, for the duration model)             | 41               | 44                     |
 
 A join into another channel than the player's last one (the first connection, a zone change) also
 records the new channel in D1 after the welcome is sent, so the server cannot report it; the bot adds
@@ -59,12 +60,12 @@ Returning players (the steady state):
 | Free limit (per day)                       | Per player-day | Limit     | Players/day at 25% headroom |
 | ------------------------------------------ | -------------- | --------- | --------------------------- |
 | Worker requests (API + upgrades)           | 23             | 100,000   | 3,260                       |
-| DO requests, messages 1:1                  | 40             | 100,000   | 1,875                       |
-| DO requests, messages 20:1 (documented)    | 11.5           | 100,000   | 6,521                       |
-| DO duration, 50 ms per event (GB-s, model) | 0.26           | 13,000    | 38,085                      |
+| DO requests, messages 1:1                  | 41             | 100,000   | 1,829                       |
+| DO requests, messages 20:1 (documented)    | 12.5           | 100,000   | 6,000                       |
+| DO duration, 50 ms per event (GB-s, model) | 0.26           | 13,000    | 37,157                      |
 | D1 rows read                               | 30             | 5,000,000 | 125,000                     |
 | D1 rows written                            | 7              | 100,000   | 10,714                      |
-| DO SQL rows read                           | 10             | 5,000,000 | 375,000                     |
+| DO SQL rows read                           | 11             | 5,000,000 | 340,909                     |
 | DO SQL rows written                        | 0              | 100,000   | no limit reached            |
 
 New players only (every player on their first day; the worst case for D1 writes):
@@ -72,12 +73,12 @@ New players only (every player on their first day; the worst case for D1 writes)
 | Free limit (per day)                       | Per player-day | Limit     | Players/day at 25% headroom |
 | ------------------------------------------ | -------------- | --------- | --------------------------- |
 | Worker requests (API + upgrades)           | 24             | 100,000   | 3,125                       |
-| DO requests, messages 1:1                  | 43             | 100,000   | 1,744                       |
-| DO requests, messages 20:1 (documented)    | 13.55          | 100,000   | 5,535                       |
-| DO duration, 50 ms per event (GB-s, model) | 0.28           | 13,000    | 35,428                      |
+| DO requests, messages 1:1                  | 44             | 100,000   | 1,704                       |
+| DO requests, messages 20:1 (documented)    | 14.55          | 100,000   | 5,154                       |
+| DO duration, 50 ms per event (GB-s, model) | 0.28           | 13,000    | 34,623                      |
 | D1 rows read                               | 36             | 5,000,000 | 104,166                     |
 | D1 rows written                            | 15             | 100,000   | 5,000                       |
-| DO SQL rows read                           | 12             | 5,000,000 | 312,500                     |
+| DO SQL rows read                           | 13             | 5,000,000 | 288,461                     |
 | DO SQL rows written                        | 0              | 100,000   | no limit reached            |
 
 ### Bottleneck
@@ -85,9 +86,9 @@ New players only (every player on their first day; the worst case for D1 writes)
 - With the documented 20:1 message ratio, the first limit reached is **Worker requests (API + upgrades)**: about
   **3,260 returning players a day** (model on measured counts).
 - If every incoming message counted as a full request (1:1), the bottleneck is **DO requests, messages 1:1**:
-  about **1,875 players a day**.
+  about **1,829 players a day**.
 - Durable Object duration is not the bottleneck under the documented billing: about
-  **38,085 players a day** at 50 ms per event (model below,
+  **37,157 players a day** at 50 ms per event (model below,
   unverified until deploy).
 
 ## Durable Object duration (model, unverified until deploy)
@@ -116,20 +117,20 @@ pages (read 2026-12-06):
 **Assumption: 50 ms of billed time per event.** An event is anything the channel
 object handles: a join (upgrade), a drop from the old channel, an emote, a close. Derivation: in this
 run the local emote round trip (client → channel → client: the handler plus the loopback network and
-the test client) has a median of 4.6 ms and a
-p95 of 16.5 ms. 50 ms is about
-3× that p95, to leave room for slower
+the test client) has a median of 3.8 ms and a
+p95 of 11.6 ms. 50 ms is about
+4.3× that p95, to leave room for slower
 production hardware and for waking from hibernation (the object is created again and reads its
 socket attachments).
 
-- **Per returning player-day:** 40 events × 0.05 s × 0.128 GB =
-  0.26 GB-s → about 38,085 players a day. A shared channel
+- **Per returning player-day:** 41 events × 0.05 s × 0.128 GB =
+  0.26 GB-s → about 37,157 players a day. A shared channel
   costs the sum of its handlers' time, so this does not grow with the number of players in a
   channel.
 - **What-if, not the documented rule:** if each event kept the object billed for the 10 s before
   hibernation ("after 10 seconds of no incoming request or event"), the same events would cost
-  40 × 10 s × 0.128 GB = 51.2 GB-s per
-  player-day → about 190 players a day. Earlier versions of this file used that as
+  41 × 10 s × 0.128 GB = 52.48 GB-s per
+  player-day → about 185 players a day. Earlier versions of this file used that as
   an upper model; the pricing page says idle objects that are eligible for hibernation are not billed
   in that window.
 - **What would break the model:** an object that is not eligible for hibernation is billed for as
@@ -140,14 +141,15 @@ socket attachments).
 - **Confirm after the first day online:** compare the Durable Objects duration metric in the
   Cloudflare dashboard with 0.26 GB-s per player-day.
 
-## Failure paths and reconnects (measured, local; one each)
+## Unit costs: failure paths, reconnects, a gear change (measured, local; one each)
 
-| Event                                                     | Worker requests | D1 read | D1 written | DO fetches | Incoming messages |
-| --------------------------------------------------------- | --------------- | ------- | ---------- | ---------- | ----------------- |
-| Forged cookie (401)                                       | 1               | 0       | 0          | 0          | 0                 |
-| Wrong Origin (403)                                        | 1               | 0       | 0          | 0          | 0                 |
-| Reconnect (upgrade + close)                               | 1               | 1       | 0          | 1          | 1                 |
-| Visit with 1 unknown emote, 1 emote, 1 rate-limited emote | 1               | 1       | 0          | 1          | 4                 |
+| Event                                                                | Worker requests | D1 read | D1 written | DO fetches | Incoming messages |
+| -------------------------------------------------------------------- | --------------- | ------- | ---------- | ---------- | ----------------- |
+| Forged cookie (401)                                                  | 1               | 0       | 0          | 0          | 0                 |
+| Wrong Origin (403)                                                   | 1               | 0       | 0          | 0          | 0                 |
+| Reconnect (upgrade + close)                                          | 1               | 1       | 0          | 1          | 1                 |
+| Visit with 1 unknown emote, 1 emote, 1 rate-limited emote            | 1               | 1       | 0          | 1          | 4                 |
+| Gear change while connected (equip or unequip; the channel shows it) | 1               | 2       | 1          | 1          | 0                 |
 
 Not measured by the bot (from code and tests):
 
@@ -247,8 +249,8 @@ none configured (each changes the account):
 ## CPU (unverified until deploy)
 
 Workers Free allows 10 ms of CPU time per request. Local wall time per API request (includes
-local D1 and the network stack, not CPU): median 31.7 ms,
-p95 46.6 ms, max 47.2 ms. The progress formula,
+local D1 and the network stack, not CPU): median 18.1 ms,
+p95 28.5 ms, max 33.3 ms. The progress formula,
 the heaviest computation, takes under 4 µs per claim even for 12 h
 (`test/unit/progress-bench.test.ts`). Production CPU time is unverified until deploy.
 
