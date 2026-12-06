@@ -3,7 +3,7 @@ import { evictDurableObject, runInDurableObject } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import { afterEach, describe, expect, it } from 'vitest';
 import { MESSAGE_BURST, type ZoneChannel } from '../../src/worker/channel';
-import { newGuest, prod, TestClock } from './helpers';
+import { newGuest, ORIGIN, prod, TestClock } from './helpers';
 import { channel, closeAll, connect, join, openSockets, sleep, WsClient, type Player } from './ws';
 
 afterEach(closeAll);
@@ -719,6 +719,108 @@ describe('gear on the character', () => {
     await a.client.next((m) => m.t === 'leave');
     const c = await join();
     expect(shown(c, a.welcome.you)).toMatchObject({ weapon: null, armor: null });
+  });
+
+  it('a refused equip or unequip while connected shows nothing and makes 0 DO requests', async () => {
+    const a = await join();
+    const b = await join();
+    expect(b.welcome.ch).toBe(a.welcome.ch);
+    await give(a, { oak_club: 1, quilted_vest: 1, copper_hatchet: 1 });
+    const clock = new TestClock();
+    const call = async (body: unknown) => {
+      const response = await clock.fetch('/api/equip', { cookie: a.cookie, body });
+      const usage = JSON.parse(response.headers.get('x-portmmo-usage')!) as Usage;
+      const { error } = (await response.json()) as { error?: string };
+      return { status: response.status, error, usage };
+    };
+    const expectNothingShown = async (body: unknown, status: number, error?: string) => {
+      const r = await call(body);
+      expect([r.status, r.error], JSON.stringify(body)).toEqual([status, error]);
+      expect(r.usage, JSON.stringify(body)).toMatchObject({ doRequests: 0, d1RowsWritten: 0 });
+    };
+    // Every refusal of the route, and the no-op answers, before anything is saved.
+    await expectNothingShown({ slot: 'weapon', item: 'mole_claw' }, 403, 'not_owned');
+    await expectNothingShown({ slot: 'armor', item: 'ashweave_coat' }, 403, 'not_owned');
+    await expectNothingShown({ slot: 'armor', item: 'oak_club' }, 400, 'bad_item'); // wrong slot
+    await expectNothingShown({ slot: 'weapon', item: 'legend_blade' }, 400, 'bad_item');
+    await expectNothingShown({ slot: 'weapon', item: 7 }, 400, 'bad_item');
+    await expectNothingShown({ slot: 'ring', item: 'oak_club' }, 400, 'bad_slot');
+    await expectNothingShown({ slot: 'weapon', item: null }, 200); // unequip an empty slot: no change
+    // The move to the meadow and nine accepted changes (each one a look) use the whole change
+    // budget; then the budget refuses an equip and an unequip.
+    for (let i = 0; i < 9; i++) {
+      expect((await call({ slot: 'weapon', item: i % 2 ? null : 'oak_club' })).status).toBe(200);
+    }
+    await expectNothingShown({ slot: 'weapon', item: 'copper_hatchet' }, 429, 'too_many_actions');
+    await expectNothingShown({ slot: 'armor', item: 'quilted_vest' }, 429, 'too_many_actions');
+    await expectNothingShown({ slot: 'weapon', item: null }, 429, 'too_many_actions');
+    await expectNothingShown({ slot: 'weapon', item: 'oak_club' }, 200); // already equipped: no-op
+
+    // B saw exactly the nine saved changes, never a requested item.
+    await b.client.next((m) => m.t === 'look' && looks(b).length === 9);
+    await sleep(200);
+    expect(looks(b).map(({ weapon, armor }) => [weapon, armor])).toEqual(
+      Array.from({ length: 9 }, (_, i) => [i % 2 ? null : 'oak_club', null]),
+    );
+    b.client.close(); // channel cap 2 in these tests: make room for a later join
+    await a.client.next((m) => m.t === 'leave');
+    const c = await join();
+    expect(c.welcome.ch).toBe(a.welcome.ch);
+    expect(shown(c, a.welcome.you)).toMatchObject({ weapon: 'oak_club', armor: null });
+  });
+
+  it('equips racing for one character: only saved changes are shown', async () => {
+    const a = await join();
+    const b = await join();
+    await give(a, { oak_club: 1, copper_hatchet: 1 });
+    const clock = new TestClock();
+    const results = await Promise.all(
+      ['oak_club', 'copper_hatchet', 'oak_club', 'copper_hatchet'].map(async (item) => {
+        const response = await clock.fetch('/api/equip', {
+          cookie: a.cookie,
+          body: { slot: 'weapon', item },
+        });
+        const usage = JSON.parse(response.headers.get('x-portmmo-usage')!) as Usage;
+        return { status: response.status, usage };
+      }),
+    );
+    const saved = results.filter((r) => r.status === 200 && r.usage.d1RowsWritten === 1);
+    expect(saved.length).toBeGreaterThanOrEqual(1);
+    for (const r of results.filter((r) => r.status !== 200)) {
+      expect(r.status).toBe(409); // conflict: another equip was saved first
+      expect(r.usage).toMatchObject({ doRequests: 0, d1RowsWritten: 0 });
+    }
+    await b.client.next((m) => m.t === 'look' && looks(b).length === saved.length);
+    await sleep(200);
+    expect(looks(b)).toHaveLength(saved.length);
+    const weapon = (await env.DB.prepare('SELECT weapon FROM characters WHERE id = ?')
+      .bind(a.cookie.split('.')[2])
+      .first<{ weapon: string }>())!.weapon;
+    expect(looks(b).at(-1)!.weapon).toBe(weapon);
+  });
+
+  it('a join takes the look from D1 only: gear in the query or headers is ignored', async () => {
+    const { cookie, state } = await newGuest();
+    await prod('/api/zone', { cookie, body: { zone: 'meadow' } });
+    const response = await prod('/api/ws?weapon=mole_claw&armor=ashweave_coat&level=20', {
+      cookie,
+      headers: { Upgrade: 'websocket', Origin: ORIGIN, 'X-Weapon': 'mole_claw', 'X-Level': '20' },
+    });
+    expect(response.status).toBe(101);
+    const client = new WsClient(response.webSocket!);
+    try {
+      const welcome = await client.next((m) => m.t === 'welcome');
+      const self = (welcome['players'] as Shown[]).find((p) => p.pid === welcome['you']);
+      expect(self).toMatchObject({ name: state.name, level: 1, weapon: null, armor: null });
+      const b = await join();
+      expect(shown(b, welcome['you'] as string)).toMatchObject({
+        level: 1,
+        weapon: null,
+        armor: null,
+      });
+    } finally {
+      client.close();
+    }
   });
 
   it('an equip without a channel connection costs no Durable Object request', async () => {
