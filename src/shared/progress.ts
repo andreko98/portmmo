@@ -1,6 +1,6 @@
 // Idle progress by formula. The server calls computeProgress once per claim; the cost depends on the
 // number of level-ups in the window (at most MAX_LEVEL loop turns), not on its length.
-import { ITEMS, ZONES, type Zone } from './content';
+import { ITEMS, ZONES, type Monster, type Zone } from './content';
 
 export const OFFLINE_CAP_MS = 12 * 60 * 60 * 1000;
 export const CLAIM_COOLDOWN_MS = 60 * 1000;
@@ -29,6 +29,21 @@ export function stats(level: number, weapon: string | null, armor: string | null
   };
 }
 
+/** One fight against one monster: search for it, hit it until it dies, rest to heal the damage. */
+export interface FightPlan {
+  searchMs: number;
+  hits: number;
+  hitMs: number;
+  restMs: number;
+}
+
+export function fightPlan(m: Monster, s: Stats): FightPlan {
+  const hits = Math.ceil(m.hp / s.atk);
+  const damageTaken = hits * Math.max(1, m.atk - s.def);
+  const restMs = Math.ceil((damageTaken / REGEN_HP_PER_S) * 1000);
+  return { searchMs: SEARCH_MS, hits, hitMs: HIT_MS, restMs };
+}
+
 export interface KillRate {
   /** Average time per kill, searching and resting included. */
   ms: number;
@@ -47,10 +62,8 @@ export function killRate(zone: Zone, level: number, s: Stats): KillRate | null {
   let xp = 0;
   let gold = 0;
   for (const m of zone.monsters) {
-    const hits = Math.ceil(m.hp / s.atk);
-    const damageTaken = hits * Math.max(1, m.atk - s.def);
-    const restMs = Math.ceil((damageTaken / REGEN_HP_PER_S) * 1000);
-    ms += m.weight * (SEARCH_MS + hits * HIT_MS + restMs);
+    const f = fightPlan(m, s);
+    ms += m.weight * (f.searchMs + f.hits * f.hitMs + f.restMs);
     xp += m.weight * m.xp;
     gold += m.weight * m.gold;
   }
