@@ -1666,6 +1666,10 @@ async function trade(browser, lang, log) {
     );
     other.ws.send('{"t":"emote","id":"wave"}');
     await sleep(1500);
+    // The text rounds up and the 1 s timer has its own phase, so the first change can come up to
+    // ~2 s after the dialog opened (measured: 60 s shown for 1.8 s). Wait for it, up to 3 s more.
+    const secondsNow = async () => Number(t.seconds.exec((await dialogState(page)).text)?.[1]);
+    await until(async () => (await secondsNow()) < seconds, 3000, 'the countdown').catch(() => {});
     const later = await dialogState(page);
     const secondsLater = Number(t.seconds.exec(later.text)?.[1]);
     check(
