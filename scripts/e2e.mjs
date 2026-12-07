@@ -8,7 +8,7 @@
 // Screenshots and a JSON log go to artifacts/e2e.
 //
 //   CHROME_PATH=<chrome.exe> node scripts/e2e.mjs [--base http://127.0.0.1:8790]
-//     [--only reset|layout|hunt|gear|trade]
+//     [--only reset|layout|hunt|gear|trade|keyboard]
 /* global document, getComputedStyle, window, MutationObserver, innerWidth, innerHeight,
    requestAnimationFrame -- used inside page.evaluate callbacks, which run in the page */
 import { randomBytes } from 'node:crypto';
@@ -23,7 +23,8 @@ const { values } = parseArgs({
     base: { type: 'string', default: 'http://127.0.0.1:8790' },
     // `reset`: only the channel reset and connection loss cases; `layout`: only the no-scroll case;
     // `hunt`: only the cosmetic hunting cases (P2); `gear`: only gear on the character (P3);
-    // `trade`: only the town shop and the leave-before-claim dialog (P4).
+    // `trade`: only the town shop and the leave-before-claim dialog (P4); `keyboard`: only the
+    // keyboard run.
     only: { type: 'string', default: 'all' },
   },
 });
@@ -1968,7 +1969,7 @@ const huntCases = [
 const gearCases = ['pt', 'en'].map((lang) => [`gear-${lang}`, (b, log) => gear(b, lang, log)]);
 const tradeCases = ['pt', 'en'].map((lang) => [`trade-${lang}`, (b, log) => trade(b, lang, log)]);
 const cases = [
-  ...(values.only === 'all' ? [['keyboard-en-1280', keyboard]] : []),
+  ...(values.only === 'all' || values.only === 'keyboard' ? [['keyboard-en-1280', keyboard]] : []),
   ...(values.only === 'all' || values.only === 'hunt' ? huntCases : []),
   ...(values.only === 'all' || values.only === 'gear' ? gearCases : []),
   ...(values.only === 'all' || values.only === 'trade' ? tradeCases : []),
