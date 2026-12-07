@@ -16,9 +16,16 @@ create before deploying" set up a copy on a new account.
   only sends choices.
 - **D1** (`migrations`): one row per character. Progress is a formula over the time since the last
   claim (capped at 12 h), so nothing runs while players are away.
-- **Changing zone or gear** first pays the progress since the last claim, but only when a claim is
-  allowed (60 s after the previous one). Within 60 s of a claim, a zone or gear change forfeits the
-  time since that claim (under a minute of progress).
+- **Changing zone** pays the progress of the zone being left, at that zone's rates, when a claim is
+  allowed (60 s after the previous one, and 60 s after arriving in a zone). Before that, the server
+  refuses the move (`409 would_forfeit`, with the time left and what would be lost, nothing saved)
+  unless the request says `forfeit: true`. The page asks first in a dialog; confirming moves and
+  loses the time since the last claim. Leaving town never asks: nothing is farmed there.
+- **Changing gear** keeps the older rule: it pays the same way when a claim is allowed, and otherwise
+  forfeits the time since the last claim (under a minute of progress) without asking.
+- **Shop, in town only:** buying and selling answer `403 not_in_town` anywhere else. Selling takes one
+  item at a time, at the server's price (half the shop price; drops have their own prices). An
+  equipped item stays counted in the bag, so its last copy cannot be sold; extra copies can.
 - **Durable Objects** (`ZoneChannel`): one object per channel of a zone (up to 40 players) for
   presence and emotes, using WebSocket Hibernation, with no timers or alarms.
 - **Guests only:** the server creates a random guest id and keeps it in a signed `__Host-` cookie
@@ -116,7 +123,8 @@ cookies signed with `k1` keep working and are re-signed on the next visit. After
 One scripted client should not be able to use up the free daily limits for everyone. In code, per
 character:
 
-- Zone, gear and shop changes: 10 at once, then 1 per minute (`429 too_many_actions`).
+- Zone, gear and shop changes (buying and selling): 10 at once, then 1 per minute
+  (`429 too_many_actions`). A move refused for its confirmation (`409 would_forfeit`) spends none.
 - Claims: 1 per 60 s. Refused requests write nothing to D1.
 - Channel messages: 6 at once, then 1 per 3 s per socket. One more closes the socket (code 4003),
   blocks the character from every channel for 5 minutes and resets that channel object, so the

@@ -61,6 +61,8 @@ const CHANNEL_SQL = { joinRead: 1, recentLeave: { read: 2, written: 5 } };
 const SET_CHANNEL_D1 = { read: 1, written: 1 };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** The visit of the day that goes shopping in town (0-based). */
+const SHOP_VISIT = 3;
 
 function newMeter() {
   return {
@@ -82,6 +84,12 @@ function newMeter() {
 class Player {
   constructor(index) {
     this.index = index;
+    // Its own new address for every run, as for a real new player: creating the character then
+    // inserts a new per-IP quota row, which writes 1 row more than updating one left by an earlier
+    // run (measured: 5 rows written against 4), so the first-day count does not depend on what the
+    // database saw before. The dev server passes this header through; production refuses it.
+    const octet = () => Math.floor(Math.random() * 250);
+    this.ip = `10.${octet()}.${octet()}.${index + 1}`;
     this.cookie = '';
     this.meter = newMeter();
     this.name = '';
@@ -90,7 +98,7 @@ class Player {
   }
 
   async api(method, path, body, { count = true } = {}) {
-    const headers = { Origin: base };
+    const headers = { Origin: base, 'CF-Connecting-IP': this.ip };
     if (this.cookie) headers.Cookie = this.cookie;
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     const started = performance.now();
@@ -218,6 +226,23 @@ async function playDay(player, { firstDay }) {
       if (zone.status !== 200) throw new Error(`zone -> ${zone.status}`);
       await player.close();
       await player.open();
+    } else if (visit === SHOP_VISIT) {
+      // One shop trip per day (P4: the shop is only in town). The claim interval has passed since
+      // the last visit, so the move to town pays the meadow instead of a claim; then one purchase
+      // and one sale, and back to the meadow. Each move ends the socket (4002) and joins again.
+      const toTown = await player.api('POST', '/api/zone', { zone: 'town' });
+      if (toTown.status !== 200 || !toTown.body.claim) throw new Error(`town -> ${toTown.status}`);
+      await player.close();
+      await player.open();
+      const bought = await player.api('POST', '/api/buy', { item: 'quilted_vest' });
+      if (bought.status !== 200) throw new Error(`buy -> ${bought.status}`);
+      const sold = await player.api('POST', '/api/sell', { item: 'quilted_vest' });
+      if (sold.status !== 200) throw new Error(`sell -> ${sold.status}`);
+      const back = await player.api('POST', '/api/zone', { zone: 'meadow' });
+      if (back.status !== 200) throw new Error(`meadow -> ${back.status}`);
+      state = back.body.state;
+      await player.close();
+      await player.open();
     } else {
       const claim = await player.api('POST', '/api/claim', {});
       if (claim.status !== 200) throw new Error(`claim -> ${claim.status}`);
@@ -234,11 +259,6 @@ async function playDay(player, { firstDay }) {
       const equip = await player.api('POST', '/api/equip', { slot: 'weapon', item });
       if (equip.status !== 200) throw new Error(`equip -> ${equip.status}`);
       equipped = true;
-    }
-    if (visit === 3) {
-      // one shop purchase per day
-      const bought = await player.api('POST', '/api/buy', { item: 'quilted_vest' });
-      if (bought.status !== 200) throw new Error(`buy -> ${bought.status}`);
     }
     for (let e = 0; e < emotesPerVisit; e++) {
       if (e === Math.floor(emotesPerVisit / 2)) {
@@ -317,6 +337,34 @@ async function unitCosts(player) {
       await player.close();
     }),
   );
+  // P4: a move refused for its confirmation, and a sale in town. The setup calls (a claim to start
+  // the claim interval, the confirmed move to town, the purchases, the way back) are not counted.
+  // Measured before the gear change, whose vest is bought here (the shop is only in town); their
+  // rows are listed after it.
+  const p4 = [];
+  await player.api('POST', '/api/claim', {}, { count: false });
+  p4.push(
+    await measure(
+      'Zone change before the claim interval, unconfirmed (409 would_forfeit)',
+      async () => {
+        const r = await player.api('POST', '/api/zone', { zone: 'town' });
+        if (r.status !== 409 || r.body.error !== 'would_forfeit') {
+          throw new Error(`unconfirmed move -> ${r.status}`);
+        }
+      },
+    ),
+  );
+  await player.api('POST', '/api/zone', { zone: 'town', forfeit: true }, { count: false });
+  for (const item of ['oak_club', 'quilted_vest']) {
+    await player.api('POST', '/api/buy', { item }, { count: false });
+  }
+  p4.push(
+    await measure('Sale in town (one item)', async () => {
+      const r = await player.api('POST', '/api/sell', { item: 'oak_club' });
+      if (r.status !== 200) throw new Error(`sell -> ${r.status}`);
+    }),
+  );
+  await player.api('POST', '/api/zone', { zone: 'meadow' }, { count: false });
   // P3: a saved gear change is shown to the character's channel (one Durable Object request). The
   // connection around it is set up on a throwaway meter, so it counts in no player-day.
   const dayMeter = player.meter;
@@ -335,6 +383,7 @@ async function unitCosts(player) {
   );
   await player.close();
   player.meter = dayMeter;
+  units.push(...p4);
   return units;
 }
 
@@ -428,7 +477,9 @@ const result = {
     reconnectsPerVisit: RECONNECTS_PER_VISIT,
     mistakenClaimsPerDay: 1,
     gearChangesPerDay: 1,
+    shopTripsPerDay: 1,
     purchasesPerDay: 1,
+    salesPerDay: 1,
     headroom: HEADROOM,
   },
   runSeconds: Math.round((Date.now() - started) / 1000),
@@ -535,10 +586,16 @@ headroom.
   day (${Math.round(w.emotesPerDay / w.visitsPerDay)} per visit, one every 3.1 s).
 - Every visit: Play (\`POST /api/guest\`), channel connection, claim, emotes, leave.
 - ${w.reconnectsPerVisit} reconnect per visit (a network blip: close + new upgrade), ${w.mistakenClaimsPerDay}
-  mistaken second claim per day (refused with 429), ${w.gearChangesPerDay} gear change and
-  ${w.purchasesPerDay} shop purchase per day. A gear change made while connected also tells the
-  character's channel (1 Durable Object request), so the others see the new look.
-- The first day also creates the character and moves it from town to the meadow.
+  mistaken second claim per day (refused with 429), ${w.gearChangesPerDay} gear change per day. A gear change
+  made while connected also tells the character's channel (1 Durable Object request), so the others
+  see the new look.
+- ${w.shopTripsPerDay} shop trip per day (the shop is only in town): on the ${SHOP_VISIT + 1}th visit the move to town
+  pays the meadow instead of a claim, then ${w.purchasesPerDay} purchase and ${w.salesPerDay} sale, then the move back
+  to the meadow. Each move ends the socket and joins the new zone's channel.
+- The first day also creates the character and moves it from town to the meadow. Each player
+  comes from its own new address, as a real new player does, so its creation inserts a new
+  per-IP quota row (1 row written more than reusing one). The shared day-quota row already exists
+  (on an empty database the first creation inserts it, once: 1 row more for one player).
 - ${w.players} players played at the same time in the same channel, so the counts include presence
   and emote broadcasts to others (outgoing messages, which are free).
 - Static files (HTML, JS, CSS) are served by Workers static assets and never invoke the Worker
@@ -630,7 +687,7 @@ socket attachments).
 - **Confirm after the first day online:** compare the Durable Objects duration metric in the
   Cloudflare dashboard with ${fmt(duration.perPlayer)} GB-s per player-day.
 
-## Unit costs: failure paths, reconnects, a gear change (measured, local; one each)
+## Unit costs: failure paths, reconnects, a gear change, a sale (measured, local; one each)
 
 ${table(
   ['Event', 'Worker requests', 'D1 read', 'D1 written', 'DO fetches', 'Incoming messages'],
@@ -683,7 +740,8 @@ clients are faster.
 
 **Limits in code, per character:**
 
-- Zone, gear and shop changes: 10 at once, then 1 per minute. A refused change reads 1 row and
+- Zone, gear and shop changes (buying and selling): 10 at once, then 1 per minute. A move refused
+  for its confirmation (409 \`would_forfeit\`) spends none of it. A refused change reads 1 row and
   writes none (\`test/worker/limits.test.ts\`, from D1's result meta).
 - Claims: 1 per 60 s. A refused claim reads 1 row and writes none.
 - Channel messages: 6 at once, then 1 per 3 s per socket; every message counts, valid or not. One
