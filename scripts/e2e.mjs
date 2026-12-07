@@ -443,6 +443,11 @@ async function keyboard(browser, log) {
         ring: style ? `${style.outlineStyle} ${style.outlineWidth}` : '',
       };
     });
+  let zoneRequests = 0;
+  page.on('request', (r) => {
+    if (new URL(r.url()).pathname === '/api/zone') zoneRequests++;
+  });
+  const moves = () => zoneRequests;
   const press = (key, path) =>
     Promise.all([
       page.waitForResponse((r) => new URL(r.url()).pathname === path),
@@ -589,12 +594,15 @@ async function keyboard(browser, log) {
     `focus starts on Cancel and Tab/Shift+Tab stay in the dialog: ${inDialog.join(' > ')}`,
     log,
   );
+  const movesBeforeEsc = moves();
   await page.keyboard.press('Escape');
   await page.locator('#forfeit:not([open])').waitFor({ state: 'attached' });
+  await page.waitForTimeout(500); // a move sent after Esc would be seen by now
   check(
     (await focused()).id === 'go-town' &&
+      moves() === movesBeforeEsc &&
       (await page.locator('#scene-title').textContent()) !== 'Town',
-    'Esc closes it as Cancel: still in the meadow, focus back on Go to town',
+    'Esc closes it as Cancel: no move request, still in the meadow, focus back on Go to town',
     log,
   );
   check((await press('Enter', '/api/zone')) === 409, 'Enter again opens the dialog again', log);
@@ -1684,6 +1692,7 @@ async function trade(browser, lang, log) {
     const sentBefore = zoneBodies.length;
     await page.getByRole('button', { name: t.cancel, exact: true }).click();
     await page.locator('#status', { hasText: t.stayed }).waitFor();
+    await page.waitForTimeout(500); // a move sent after closing would be seen by now
     let after = await dialogState(page);
     check(
       !after.open && after.focus === 'zone:town' && zoneBodies.length === sentBefore,
@@ -1692,16 +1701,47 @@ async function trade(browser, lang, log) {
     );
     const again = await zoneAnswer(() => town.click());
     await page.locator('#forfeit[open]').waitFor();
+    const sentBeforeEsc = zoneBodies.length;
     await page.keyboard.press('Escape');
     await page.locator('#forfeit:not([open])').waitFor({ state: 'attached' });
+    await page.waitForTimeout(500);
     after = await dialogState(page);
     check(
       again.status === 409 &&
+        zoneBodies.length === sentBeforeEsc &&
         after.focus === 'zone:town' &&
         (await page.locator('#scene-title').textContent()) === ZONE[lang],
-      'Esc is Cancel: still in the meadow, focus back on the Town button',
+      'Esc is Cancel: no move request, still in the meadow, focus back on the Town button',
       log,
     );
+
+    // An answer that arrives while the dialog is open (a claim held back 1.5 s) re-renders the zone
+    // buttons under it: the dialog stays open with focus on Cancel, and closing it puts focus on the
+    // new Town button (the one that opened it is gone).
+    await page.route('**/api/claim', async (route) => {
+      await sleep(1500);
+      await route.continue();
+    });
+    await page.locator('#tab-character').click();
+    const claimAnswer = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/claim');
+    await page.locator('#claim').click();
+    await page.locator('#tab-zones').click();
+    const opener = await town.elementHandle();
+    await zoneAnswer(() => town.click());
+    await page.locator('#forfeit[open]').waitFor();
+    await claimAnswer;
+    await page.waitForTimeout(200);
+    const during = await dialogState(page);
+    const openerGone = await opener.evaluate((el) => !el.isConnected);
+    await page.getByRole('button', { name: t.cancel, exact: true }).click();
+    await page.locator('#forfeit:not([open])').waitFor({ state: 'attached' });
+    after = await dialogState(page);
+    check(
+      openerGone && during.open && during.focus === 'forfeit-cancel' && after.focus === 'zone:town',
+      `a re-render under the open dialog (claim answer) keeps it open with focus on Cancel; after Cancel focus is on the new Town button (opener replaced: ${openerGone})`,
+      log,
+    );
+    await page.unroute('**/api/claim');
 
     // Confirm: sent again with forfeit: true; moves and loses the time since the last claim.
     await zoneAnswer(() => town.click());
@@ -1780,10 +1820,14 @@ async function trade(browser, lang, log) {
       `sold the spare club: +20 gold (${goldBefore} -> ${await stat(page, t.gold)}), "${await page.locator('#status').textContent()}", the equipped last copy has no sell button`,
       log,
     );
-    const intended = consoleErrors.filter((e) => e.includes('status of 409')).length;
+    const conflicts = consoleErrors.filter((e) => e.includes('status of 409')).length;
+    const cooldowns = consoleErrors.filter((e) => e.includes('status of 429')).length;
     check(
-      h.errors.length === 0 && consoleErrors.length === intended && intended === 3,
-      `no page errors; console errors only the 3 intended 409s (${consoleErrors.join(' | ') || 'none'})`,
+      h.errors.length === 0 &&
+        consoleErrors.length === conflicts + cooldowns &&
+        conflicts === 4 &&
+        cooldowns === 1,
+      `no page errors; console errors only the 4 intended 409s and the held-back claim's 429 (${consoleErrors.length})`,
       log,
     );
   } finally {
