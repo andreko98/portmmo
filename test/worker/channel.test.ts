@@ -915,4 +915,21 @@ describe('trade and zone doors', () => {
       client.close();
     }
   });
+
+  it('a join with a zone and channel in the query lands in the D1 zone, channel 1 (the first with room)', async () => {
+    const guest = await newGuest(); // a new character is in town; town channel 1 is empty
+    const response = await prod('/api/ws?zone=meadow&ch=2', {
+      cookie: guest.cookie,
+      headers: { Upgrade: 'websocket', Origin: ORIGIN },
+    });
+    expect(response.status).toBe(101);
+    const client = new WsClient(response.webSocket!);
+    try {
+      expect(await client.next((m) => m.t === 'welcome')).toMatchObject({ zone: 'town', ch: 1 });
+      expect(await character(guest)).toMatchObject({ zone: 'town', channel: 'town:1' });
+      expect(await openSockets('town', 1)).toBe(1);
+    } finally {
+      client.close();
+    }
+  });
 });

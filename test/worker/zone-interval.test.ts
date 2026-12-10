@@ -223,6 +223,53 @@ describe('zone change before the claim interval', () => {
   });
 });
 
+describe('the 60 s edge (a fixed server clock)', () => {
+  let t0: number;
+  let before: CharacterRow;
+  beforeEach(async () => {
+    t0 = Date.now();
+    clock.at = t0;
+    expect((await post('/api/zone', { zone: 'meadow' })).status).toBe(200); // last claim at t0
+    before = await row();
+    expect(before.last_claim_at).toBe(t0);
+  });
+
+  it('a forfeit: true move at 59 999 ms pays nothing and opens a new window', async () => {
+    clock.at = t0 + CLAIM_COOLDOWN_MS - 1;
+    const lost = progress(before, 'meadow', clock.at);
+    expect(lost.goldGained).toBeGreaterThan(0); // there is something to lose
+    const moved = await post('/api/zone', { zone: 'town', forfeit: true });
+    expect(moved.status).toBe(200);
+    expect(moved.body.claim).toBeNull();
+    expect(moved.body.state).toMatchObject({ zone: 'town', gold: before.gold });
+    expect(await row()).toMatchObject({
+      zone: 'town',
+      gold: before.gold,
+      xp: before.xp,
+      level: before.level,
+      inventory: before.inventory,
+      last_claim_at: t0,
+      window_start: t0 + CLAIM_COOLDOWN_MS - 1,
+    });
+  });
+
+  it('at 59 999 ms a move without the flag is refused; at exactly 60 000 ms it pays', async () => {
+    clock.at = t0 + CLAIM_COOLDOWN_MS - 1;
+    const refused = await post('/api/zone', { zone: 'town' });
+    expect([refused.status, refused.body.retryAfterMs, refused.written]).toEqual([409, 1, 0]);
+    clock.at = t0 + CLAIM_COOLDOWN_MS;
+    const expected = progress(before, 'meadow', clock.at);
+    const moved = await post('/api/zone', { zone: 'town' });
+    expect(moved.status).toBe(200);
+    expect(moved.body.claim).toMatchObject({ kills: expected.kills, gold: expected.goldGained });
+    expect(await row()).toMatchObject({
+      zone: 'town',
+      gold: before.gold + expected.goldGained,
+      last_claim_at: t0 + CLAIM_COOLDOWN_MS,
+    });
+  });
+});
+
 describe('claim and move racing', () => {
   for (const forfeit of [false, true]) {
     it(`pay at most once (move with forfeit: ${forfeit})`, async () => {

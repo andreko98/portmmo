@@ -34,6 +34,8 @@ export function prod(path: string, call: Call = {}): Promise<Response> {
 /** The same router with a clock the test moves forward (only tests and the dev entry can do this). */
 export class TestClock {
   offset = 0;
+  /** When set, the server time is exactly this value (for exact edges); otherwise real time + offset. */
+  at: number | null = null;
   advance(ms: number): void {
     this.offset += ms;
   }
@@ -42,7 +44,7 @@ export class TestClock {
       request(path, call),
       { ...env, ...overrides },
       {
-        now: () => Date.now() + this.offset,
+        now: () => this.at ?? Date.now() + this.offset,
         reportUsage: true, // D1 rows and DO requests per response, from D1 meta
       },
     );
