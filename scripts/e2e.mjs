@@ -1831,6 +1831,30 @@ async function trade(browser, lang, log) {
       `sold the spare club: +20 gold (${goldBefore} -> ${await stat(page, t.gold)}), "${await page.locator('#status').textContent()}", the equipped last copy has no sell button`,
       log,
     );
+
+    // 5. Reconnect: a reload shows the saved move, purchases and sale (from the server, not the page).
+    const goldAfter = await stat(page, t.gold);
+    const sellList = (await page.locator('#sell').textContent()).replace(/\s+/g, ' ');
+    await page.reload({ waitUntil: 'networkidle' });
+    const [resumedResponse] = await Promise.all([
+      page.waitForResponse((r) => new URL(r.url()).pathname === '/api/guest'),
+      page.getByRole('button', { name: new RegExp(t.continue) }).click(),
+    ]);
+    const resumed = (await resumedResponse.json()).state;
+    await page.locator('#scene-title', { hasText: t.town }).waitFor();
+    await page.locator('#tab-shop').click();
+    check(
+      resumedResponse.status() === 200 &&
+        resumed.zone === 'town' &&
+        resumed.gold === sold.state.gold &&
+        JSON.stringify(resumed.inventory) === JSON.stringify(sold.state.inventory) &&
+        resumed.weapon === 'oak_club' &&
+        resumed.armor === 'quilted_vest' &&
+        (await stat(page, t.gold)) === goldAfter &&
+        (await page.locator('#sell').textContent()).replace(/\s+/g, ' ') === sellList,
+      `reload + continue: still in town with ${resumed.gold} gold, the same bag, gear and sell list`,
+      log,
+    );
     const conflicts = consoleErrors.filter((e) => e.includes('status of 409')).length;
     const cooldowns = consoleErrors.filter((e) => e.includes('status of 429')).length;
     check(

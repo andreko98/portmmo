@@ -834,3 +834,85 @@ describe('gear on the character', () => {
     });
   });
 });
+
+// P4 doors: gold, bag and zone change only through the HTTP routes (trade.test.ts and
+// zone-interval.test.ts cover the accepted and refused HTTP doors). The socket accepts emotes only,
+// a refused move leaves the player where it was, and a join takes the zone from D1.
+describe('trade and zone doors', () => {
+  const character = (p: { cookie: string }) =>
+    env.DB.prepare('SELECT * FROM characters WHERE id = ?').bind(p.cookie.split('.')[2]).first();
+
+  it('buy, sell and zone messages over the socket are refused and change nothing', async () => {
+    const a = await join('town'); // in town a buy, a sale and leaving are allowed over HTTP
+    await env.DB.prepare('UPDATE characters SET gold = 100, inventory = ? WHERE id = ?')
+      .bind(JSON.stringify({ oak_club: 2 }), a.cookie.split('.')[2])
+      .run();
+    const before = await character(a);
+    const forged = [
+      { t: 'buy', item: 'oak_club' },
+      { t: 'sell', item: 'oak_club' },
+      { t: 'zone', zone: 'meadow' },
+      { t: 'zone', zone: 'meadow', forfeit: true },
+    ];
+    for (const message of forged) {
+      const errors = a.client.of('error').length;
+      a.client.send(message);
+      await a.client.next((m) => m.t === 'error' && a.client.of('error').length > errors);
+      expect(a.client.of('error').at(-1), JSON.stringify(message)).toMatchObject({
+        code: 'bad_emote',
+      });
+    }
+    expect(await character(a)).toEqual(before);
+    expect(a.client.closed).toBe(false);
+    expect((await connect(a.cookie, a.name)).welcome).toMatchObject({ zone: 'town' });
+  });
+
+  it('a refused move (409 would_forfeit) while connected: 0 rows, 0 channel requests, the player stays', async () => {
+    const a = await join('meadow'); // entering the meadow starts the claim interval
+    const b = await join('meadow');
+    expect(b.welcome.ch).toBe(a.welcome.ch);
+    const before = await character(a);
+    const response = await new TestClock().fetch('/api/zone', {
+      cookie: a.cookie,
+      body: { zone: 'town' },
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ error: 'would_forfeit' });
+    expect(JSON.parse(response.headers.get('x-portmmo-usage')!)).toMatchObject({
+      d1RowsWritten: 0,
+      doRequests: 0,
+    });
+    expect(await character(a)).toEqual(before);
+    // Still present: its emote reaches b, nobody saw it leave, its socket is open.
+    a.client.send({ t: 'emote', id: 'wave' });
+    expect(await b.client.next((m) => m.t === 'emote')).toMatchObject({ from: a.welcome.you });
+    expect(b.client.of('leave')).toEqual([]);
+    expect(a.client.closed).toBe(false);
+    expect(await openSockets('meadow', a.welcome.ch)).toBe(2);
+    // A reconnect lands in the old zone.
+    expect((await connect(a.cookie, a.name)).welcome).toMatchObject({
+      zone: 'meadow',
+      ch: a.welcome.ch,
+    });
+  });
+
+  it('a join takes the zone from D1 only: a zone or channel in the query or headers is ignored', async () => {
+    const { cookie } = await newGuest(); // a new character is in town
+    const response = await prod('/api/ws?zone=meadow&ch=2', {
+      cookie,
+      headers: {
+        Upgrade: 'websocket',
+        Origin: ORIGIN,
+        'X-Zone': 'meadow',
+        'x-portmmo-channel': JSON.stringify({ zone: 'meadow', n: 2 }),
+      },
+    });
+    expect(response.status).toBe(101);
+    const client = new WsClient(response.webSocket!);
+    try {
+      expect(await client.next((m) => m.t === 'welcome')).toMatchObject({ zone: 'town' });
+    } finally {
+      client.close();
+    }
+  });
+});
