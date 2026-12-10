@@ -1739,10 +1739,17 @@ async function trade(browser, lang, log) {
     const openerGone = await opener.evaluate((el) => !el.isConnected);
     await page.getByRole('button', { name: t.cancel, exact: true }).click();
     await page.locator('#forfeit:not([open])').waitFor({ state: 'attached' });
+    // The close event (which moves focus) runs a task after "open" is removed (measured: focus
+    // still on Cancel right after, on the Town button 20 ms later). Wait for it, up to 1 s.
+    await until(
+      async () => (await dialogState(page)).focus !== 'forfeit-cancel',
+      1000,
+      'focus to leave the dialog',
+    ).catch(() => {});
     after = await dialogState(page);
     check(
       openerGone && during.open && during.focus === 'forfeit-cancel' && after.focus === 'zone:town',
-      `a re-render under the open dialog (claim answer) keeps it open with focus on Cancel; after Cancel focus is on the new Town button (opener replaced: ${openerGone})`,
+      `a re-render under the open dialog (claim answer) keeps it open with focus on Cancel; after Cancel focus is on the new Town button (opener replaced: ${openerGone}; open ${during.open}, focus ${during.focus}, then ${after.focus})`,
       log,
     );
     await page.unroute('**/api/claim');
