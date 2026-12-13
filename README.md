@@ -25,7 +25,12 @@ create before deploying" set up a copy on a new account.
   forfeits the time since the last claim (under a minute of progress) without asking.
 - **Shop, in town only:** buying and selling answer `403 not_in_town` anywhere else. Selling takes one
   item at a time, at the server's price (half the shop price; drops have their own prices). An
-  equipped item stays counted in the bag, so its last copy cannot be sold; extra copies can.
+  equipped item stays counted in the bag, so its last copy cannot be sold; extra copies can. Both
+  lists show each item's attack and defense.
+- **Sell All** (`POST /api/sell-all`, in town only) sells every item in the bag except the copies the
+  equipped weapon and armor use, in one save, at the same prices. The server works out what is sold
+  and for how much; the request body is ignored. A bag with nothing else answers
+  `409 nothing_to_sell` and saves nothing. The page asks first in a dialog with the count and gold.
 - **Durable Objects** (`ZoneChannel`): one object per channel of a zone (up to 40 players) for
   presence and emotes, using WebSocket Hibernation, with no timers or alarms.
 - **Guests only:** the server creates a random guest id and keeps it in a signed `__Host-` cookie
@@ -123,8 +128,9 @@ cookies signed with `k1` keep working and are re-signed on the next visit. After
 One scripted client should not be able to use up the free daily limits for everyone. In code, per
 character:
 
-- Zone, gear and shop changes (buying and selling): 10 at once, then 1 per minute
-  (`429 too_many_actions`). A move refused for its confirmation (`409 would_forfeit`) spends none.
+- Zone, gear and shop changes (buying, selling, Sell All): 10 at once, then 1 per minute
+  (`429 too_many_actions`); a Sell All is one change. A move refused for its confirmation
+  (`409 would_forfeit`) and a refused Sell All (`403`, `409 nothing_to_sell`) spend none.
 - Claims: 1 per 60 s. Refused requests write nothing to D1.
 - Channel messages: 6 at once, then 1 per 3 s per socket. One more closes the socket (code 4003),
   blocks the character from every channel for 5 minutes and resets that channel object, so the

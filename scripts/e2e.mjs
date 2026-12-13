@@ -4,11 +4,12 @@
 // emote round trip -> reload keeps the state. Then, in PT and EN: the page never scrolls and the scene
 // stays visible with each tab open; a channel reset caused by a flooding raw client is invisible to
 // the other players, and a real loss is still reported. P4: the shop only in town (buy and sell),
-// and the dialog before leaving a hunting zone ahead of the claim interval.
+// and the dialog before leaving a hunting zone ahead of the claim interval. P5: Sell All with its
+// confirmation, and attack/defense in the sell list.
 // Screenshots and a JSON log go to artifacts/e2e.
 //
 //   CHROME_PATH=<chrome.exe> node scripts/e2e.mjs [--base http://127.0.0.1:8790]
-//     [--only reset|layout|hunt|gear|trade|keyboard]
+//     [--only reset|layout|hunt|gear|trade|sellall|keyboard]
 /* global document, getComputedStyle, window, MutationObserver, innerWidth, innerHeight,
    requestAnimationFrame -- used inside page.evaluate callbacks, which run in the page */
 import { randomBytes } from 'node:crypto';
@@ -23,8 +24,8 @@ const { values } = parseArgs({
     base: { type: 'string', default: 'http://127.0.0.1:8790' },
     // `reset`: only the channel reset and connection loss cases; `layout`: only the no-scroll case;
     // `hunt`: only the cosmetic hunting cases (P2); `gear`: only gear on the character (P3);
-    // `trade`: only the town shop and the leave-before-claim dialog (P4); `keyboard`: only the
-    // keyboard run.
+    // `trade`: only the town shop and the leave-before-claim dialog (P4); `sellall`: only Sell All
+    // and the sell list's stats (P5); `keyboard`: only the keyboard run.
     only: { type: 'string', default: 'all' },
   },
 });
@@ -1575,9 +1576,9 @@ async function gear(browser, lang, log) {
 // ---------------------------------------------------------------- town shop and dialog (P4)
 
 /** What the dialog shows and where focus is; `box` is inside the window. */
-function dialogState(page) {
-  return page.evaluate(() => {
-    const d = document.getElementById('forfeit');
+function dialogState(page, id = 'forfeit') {
+  return page.evaluate((id) => {
+    const d = document.getElementById(id);
     const r = d.getBoundingClientRect();
     const doc = document.scrollingElement;
     const labelledBy = document.getElementById(d.getAttribute('aria-labelledby'));
@@ -1593,7 +1594,7 @@ function dialogState(page) {
       noScroll: doc.scrollWidth <= innerWidth && doc.scrollHeight <= innerHeight,
       size: `${Math.round(r.width)}x${Math.round(r.height)} in ${innerWidth}x${innerHeight}`,
     };
-  });
+  }, id);
 }
 
 /**
@@ -1615,7 +1616,9 @@ async function trade(browser, lang, log) {
   const consoleErrors = [];
   page.on('console', (m) => m.type() === 'error' && consoleErrors.push(m.text()));
   const trades = () =>
-    h.requests.filter((u) => ['/api/buy', '/api/sell'].includes(new URL(u).pathname)).length;
+    h.requests.filter((u) =>
+      ['/api/buy', '/api/sell', '/api/sell-all'].includes(new URL(u).pathname),
+    ).length;
   const zoneAnswer = (action) =>
     Promise.all([
       page.waitForResponse((r) => new URL(r.url()).pathname === '/api/zone'),
@@ -1627,7 +1630,8 @@ async function trade(browser, lang, log) {
     check(
       (await page.locator('#shop-closed-text').textContent()).includes(t.shopClosed) &&
         (await page.getByRole('button', { name: t.goTown, exact: true }).isVisible()) &&
-        (await page.locator('#panel-shop button').count()) === 1 &&
+        (await page.locator('#panel-shop button:visible').count()) === 1 &&
+        !(await page.locator('#sell-all').isVisible()) &&
         trades() === 0,
       `meadow: the Shop tab says "${await page.locator('#shop-closed-text').textContent()}", its only button is "${t.goTown}", no trade request sent`,
       log,
@@ -1871,6 +1875,376 @@ async function trade(browser, lang, log) {
   }
 }
 
+// ---------------------------------------------------------------- sell all (P5)
+
+/** Expected texts and numbers, written out here (not imported) so the page is checked against them. */
+const SELL_PRICE = {
+  hopper_fang: 25,
+  mole_claw: 300,
+  ashweave_coat: 450,
+  oak_club: 20,
+  quilted_vest: 30,
+  copper_hatchet: 200,
+  riveted_jerkin: 300,
+};
+const ITEM_STATS = {
+  hopper_fang: [3, 0],
+  mole_claw: [9, 0],
+  ashweave_coat: [0, 7],
+  oak_club: [2, 0],
+  quilted_vest: [0, 2],
+  copper_hatchet: [6, 0],
+  riveted_jerkin: [0, 5],
+};
+const SELL_ALL_TEXT = {
+  pt: {
+    button: 'Vender tudo',
+    title: 'Vender tudo?',
+    text: (n, gold) => `Vender ${n === 1 ? '1 item' : `${n} itens`} por ${gold} de ouro.`,
+    keeps: 'A arma e a armadura equipadas ficam com você.',
+    done: (n, gold) => `Vendeu ${n === 1 ? '1 item' : `${n} itens`}, +${gold} de ouro.`,
+    empty: 'Nada para vender: a bolsa está vazia.',
+    inUse: 'em uso: remova para vender',
+    attack: 'Ataque',
+    defense: 'Defesa',
+    names: {
+      hopper_fang: 'Faca de Presa',
+      oak_club: 'Clava de Carvalho',
+      quilted_vest: 'Colete Acolchoado',
+      copper_hatchet: 'Machadinha de Cobre',
+      riveted_jerkin: 'Gibão Rebitado',
+      mole_claw: 'Garra de Toupeira',
+      ashweave_coat: 'Casaco de Cinzas',
+    },
+  },
+  en: {
+    button: 'Sell All',
+    title: 'Sell everything?',
+    text: (n, gold) => `Sell ${n === 1 ? '1 item' : `${n} items`} for ${gold} gold.`,
+    keeps: 'Your equipped weapon and armor stay with you.',
+    done: (n, gold) => `Sold ${n === 1 ? '1 item' : `${n} items`}, +${gold} gold.`,
+    empty: 'Nothing to sell: the bag is empty.',
+    inUse: 'in use: remove it to sell',
+    attack: 'Attack',
+    defense: 'Defense',
+    names: {
+      hopper_fang: 'Fang Knife',
+      oak_club: 'Oak Club',
+      quilted_vest: 'Quilted Vest',
+      copper_hatchet: 'Copper Hatchet',
+      riveted_jerkin: 'Riveted Jerkin',
+      mole_claw: 'Mole Claw',
+      ashweave_coat: 'Ashweave Coat',
+    },
+  },
+};
+
+/** "Name (+N Attack)" as the buy list writes it. */
+function itemWithStats(lang, id) {
+  const x = SELL_ALL_TEXT[lang];
+  const [atk, def] = ITEM_STATS[id];
+  const bonus = [atk && `+${atk} ${x.attack}`, def && `+${def} ${x.defense}`].filter(Boolean);
+  return `${x.names[id]} (${bonus.join(', ')})`;
+}
+
+/** What Sell All should do with this state: every copy except the equipped ones. */
+function expectedSale(state) {
+  const kept = {};
+  let count = 0;
+  let gold = 0;
+  for (const [id, n] of Object.entries(state.inventory)) {
+    if (!(id in SELL_PRICE) || n < 1) {
+      kept[id] = n;
+      continue;
+    }
+    const inUse = Math.min(n, (state.weapon === id ? 1 : 0) + (state.armor === id ? 1 : 0));
+    if (inUse > 0) kept[id] = inUse;
+    count += n - inUse;
+    gold += (n - inUse) * SELL_PRICE[id];
+  }
+  return { kept, count, gold };
+}
+
+/** The sell list's labels, and the labels the state calls for. */
+async function sellLabels(page, lang, state) {
+  const shown = await page.locator('#sell li > span').allTextContents();
+  const wanted = Object.entries(state.inventory)
+    .filter(([id, n]) => n > 0 && id in SELL_PRICE)
+    .map(([id, n]) => {
+      const inUse = (state.weapon === id ? 1 : 0) + (state.armor === id ? 1 : 0);
+      return `${itemWithStats(lang, id)} ×${n}${n <= inUse ? ` · ${SELL_ALL_TEXT[lang].inUse}` : ''}`;
+    });
+  return {
+    shown,
+    wanted,
+    same: JSON.stringify(shown.toSorted()) === JSON.stringify(wanted.toSorted()),
+  };
+}
+
+const sameBag = (a, b) =>
+  JSON.stringify(Object.entries(a).toSorted()) === JSON.stringify(Object.entries(b).toSorted());
+
+/**
+ * Sell All through the UI at one window size: disabled with an empty bag (a click sends nothing);
+ * the sell list shows each item's attack/defense like the buy list; the dialog names the count and
+ * the gold the server will pay; Cancel and Esc send nothing and return focus; Confirm sends an empty
+ * body, keeps only the equipped weapon and armor, and shows the server's numbers; a reload shows the
+ * saved result.
+ */
+async function sellall(browser, lang, width, log) {
+  const t = TEXT[lang];
+  const x = SELL_ALL_TEXT[lang];
+  const height = width === 1280 ? 720 : 844;
+  const context = await browser.newContext({
+    viewport: { width, height },
+    extraHTTPHeaders: { 'CF-Connecting-IP': randomIp() },
+  });
+  const page = await context.newPage();
+  const path = (r) => new URL(r.url()).pathname;
+  const errors = [];
+  const consoleErrors = [];
+  const sellAllSent = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  page.on('console', (m) => m.type() === 'error' && consoleErrors.push(m.text()));
+  page.on('request', (r) => {
+    if (path(r) === '/api/sell-all') sellAllSent.push({ method: r.method(), body: r.postData() });
+  });
+  const button = page.locator('#sell-all');
+  const dialog = () => dialogState(page, 'sell-all-dialog');
+  const focusBack = () =>
+    until(async () => (await dialog()).focus === 'sell-all', 1000, 'focus back on Sell All').catch(
+      () => {},
+    );
+  const nothingHappens = async (what) => {
+    const before = sellAllSent.length;
+    await button.click({ force: true }); // aria-disabled: Playwright would wait for it otherwise
+    await button.focus();
+    await page.keyboard.press('Enter');
+    await page.keyboard.press('Space');
+    await page.waitForTimeout(500); // a request sent by those would be seen by now
+    const d = await dialog();
+    check(
+      (await button.getAttribute('aria-disabled')) === 'true' &&
+        !d.open &&
+        sellAllSent.length === before,
+      `${what}: "${await button.textContent()}" is aria-disabled; click, Enter and Space open no dialog and send no request`,
+      log,
+    );
+  };
+  try {
+    // 1. A new guest in town with an empty bag: the button is there but disabled.
+    await page.goto(`${base}/?dev=1&lang=${lang}`, { waitUntil: 'networkidle' });
+    await page.getByRole('button', { name: t.play, exact: true }).click();
+    await page.locator('#dev').waitFor();
+    await page.locator('#scene-title', { hasText: t.town }).waitFor();
+    await page.locator('#tab-shop').click();
+    check(
+      (await button.isVisible()) &&
+        (await button.textContent()) === x.button &&
+        (await page.getByRole('button', { name: x.button, exact: true }).isVisible()) &&
+        (await page.locator('#sell').textContent()) === x.empty,
+      `new guest in town: "${x.button}" shown above the sell list, which says "${await page.locator('#sell').textContent()}"`,
+      log,
+    );
+    await nothingHappens('empty bag');
+
+    // 2. Outside town the shop is closed: no Sell All button.
+    await page.locator('#tab-zones').click();
+    await page.locator('[data-key="zone:meadow"]').click();
+    await page.locator('#scene-title', { hasText: ZONE[lang] }).waitFor();
+    await page.locator('#tab-shop').click();
+    check(
+      !(await button.isVisible()) && (await page.locator('#go-town').isVisible()),
+      'meadow: the shop is closed and the Sell All button is not shown',
+      log,
+    );
+
+    // 3. Earn gold (dev clock +2 h), go to town, buy 3 clubs and 2 vests, equip one of each.
+    await page.locator('#tab-character').click();
+    await Promise.all([
+      page.waitForResponse((r) => path(r) === '/api/me'),
+      page.locator('#advance').click(),
+    ]);
+    await page.locator('#tab-shop').click();
+    const [moved] = await Promise.all([
+      page.waitForResponse((r) => path(r) === '/api/zone'),
+      page.locator('#go-town').click(),
+    ]);
+    if (moved.status() !== 200) throw new Error(`to town -> ${moved.status()}`);
+    await page.locator('#scene-title', { hasText: t.town }).waitFor();
+    for (const id of ['oak_club', 'oak_club', 'oak_club', 'quilted_vest', 'quilted_vest'])
+      await buyItem(page, id);
+    let state = null;
+    for (const id of ['oak_club', 'quilted_vest']) {
+      await page.locator('#tab-bag').click();
+      const [equipped] = await Promise.all([
+        page.waitForResponse((r) => path(r) === '/api/equip'),
+        page.locator(`[data-key="bag:${id}"]`).click(),
+      ]);
+      if (equipped.status() !== 200) throw new Error(`equip ${id} -> ${equipped.status()}`);
+      state = (await equipped.json()).state;
+    }
+    await page.locator('#tab-shop').click();
+    await page.locator('#sell li').last().scrollIntoViewIfNeeded(); // the whole sell list in the shot
+
+    // 4. The sell list shows each item's attack/defense, written as the buy list writes it.
+    const labels = await sellLabels(page, lang, state);
+    const buyLabels = await page.locator('#shop li > span').allTextContents();
+    const sameAsBuy = ['oak_club', 'quilted_vest'].every((id) =>
+      buyLabels.some((l) => l.startsWith(itemWithStats(lang, id))),
+    );
+    check(
+      labels.same && sameAsBuy && labels.shown.every((l) => /\(\+\d+ /.test(l)),
+      `sell list with stats, as in the buy list: ${labels.shown.map((l) => `"${l}"`).join(', ')}`,
+      log,
+    );
+    await page.screenshot({ path: join(out, `sellall-${lang}-${width}-list.png`) });
+
+    // 5. The dialog: modal, labelled, the count and gold the server will pay, focus on Cancel.
+    const sale = expectedSale(state);
+    const goldBefore = await stat(page, t.gold);
+    const bagText = await page.locator('#sell').textContent();
+    check(
+      goldBefore === state.gold &&
+        sale.count > 0 &&
+        (await button.getAttribute('aria-disabled')) === null,
+      `before: ${state.gold} gold, bag ${JSON.stringify(state.inventory)}, weapon ${state.weapon}, armor ${state.armor}; expected sale ${sale.count} items for ${sale.gold} gold; the button is enabled`,
+      log,
+    );
+    await button.click();
+    await page.locator('#sell-all-dialog[open]').waitFor();
+    const opened = await dialog();
+    check(
+      opened.modal &&
+        opened.ariaModal === 'true' &&
+        opened.name === x.title &&
+        (await page.getByRole('dialog', { name: x.title }).isVisible()) &&
+        opened.text.includes(x.text(sale.count, sale.gold)) &&
+        opened.text.includes(x.keeps) &&
+        opened.focus === 'sell-all-cancel' &&
+        opened.inside &&
+        opened.noScroll,
+      `dialog "${opened.name}" (modal, aria-modal, labelled), ${opened.size}, focus on Cancel: "${opened.text}"`,
+      log,
+    );
+    const cycle = [];
+    for (const key of ['Tab', 'Tab', 'Shift+Tab', 'Shift+Tab']) {
+      await page.keyboard.press(key);
+      cycle.push((await dialog()).focus);
+    }
+    check(
+      cycle.join() === 'sell-all-confirm,sell-all-cancel,sell-all-confirm,sell-all-cancel',
+      `Tab and Shift+Tab stay in the dialog: ${cycle.join(' -> ')}`,
+      log,
+    );
+    await page.screenshot({ path: join(out, `sellall-${lang}-${width}-dialog.png`) });
+
+    // 6. Cancel, then Esc (also with focus on Confirm): closed, focus back, nothing sent or changed.
+    await page.locator('#sell-all-cancel').click();
+    await page.locator('#sell-all-dialog:not([open])').waitFor({ state: 'attached' });
+    await focusBack();
+    await page.waitForTimeout(500);
+    let after = await dialog();
+    check(
+      !after.open &&
+        after.focus === 'sell-all' &&
+        sellAllSent.length === 0 &&
+        (await page.locator('#sell').textContent()) === bagText &&
+        (await stat(page, t.gold)) === goldBefore,
+      'Cancel: dialog closed, focus back on Sell All, no request, bag and gold unchanged',
+      log,
+    );
+    for (const tabs of [0, 1]) {
+      await button.click();
+      await page.locator('#sell-all-dialog[open]').waitFor();
+      for (let i = 0; i < tabs; i++) await page.keyboard.press('Tab');
+      const focused = (await dialog()).focus;
+      await page.keyboard.press('Escape');
+      await page.locator('#sell-all-dialog:not([open])').waitFor({ state: 'attached' });
+      await focusBack();
+      await page.waitForTimeout(500);
+      after = await dialog();
+      check(
+        after.focus === 'sell-all' &&
+          sellAllSent.length === 0 &&
+          (await page.locator('#sell').textContent()) === bagText &&
+          (await stat(page, t.gold)) === goldBefore,
+        `Esc with focus on ${focused} is Cancel: no request, focus back on Sell All, bag and gold unchanged`,
+        log,
+      );
+    }
+
+    // 7. Confirm: one request with an empty body; only the equipped copies stay; the server's gold.
+    await button.click();
+    await page.locator('#sell-all-dialog[open]').waitFor();
+    const [answer] = await Promise.all([
+      page.waitForResponse((r) => path(r) === '/api/sell-all'),
+      page.locator('#sell-all-confirm').click(),
+    ]);
+    const body = await answer.json();
+    await page.locator('#status', { hasText: x.done(sale.count, sale.gold) }).waitFor();
+    await focusBack();
+    const confirmed = await dialog();
+    check(
+      answer.status() === 200 &&
+        sellAllSent.length === 1 &&
+        sellAllSent[0].method === 'POST' &&
+        sellAllSent[0].body === '{}' &&
+        body.sold.count === sale.count &&
+        body.sold.gold === sale.gold &&
+        body.state.gold === state.gold + sale.gold &&
+        sameBag(body.state.inventory, sale.kept) &&
+        sameBag(body.state.inventory, { oak_club: 1, quilted_vest: 1 }) &&
+        body.state.weapon === 'oak_club' &&
+        body.state.armor === 'quilted_vest',
+      `Confirm: 1 POST with body ${sellAllSent[0]?.body} -> ${answer.status()}, sold ${body.sold.count} items for ${body.sold.gold} gold, bag ${JSON.stringify(body.state.inventory)}, still wearing ${body.state.weapon} and ${body.state.armor}`,
+      log,
+    );
+    const labelsAfter = await sellLabels(page, lang, body.state);
+    check(
+      (await stat(page, t.gold)) === goldBefore + sale.gold &&
+        (await page.locator('#status').textContent()).includes(x.done(sale.count, sale.gold)) &&
+        !confirmed.open &&
+        confirmed.focus === 'sell-all' &&
+        labelsAfter.same &&
+        labelsAfter.shown.length === 2 &&
+        labelsAfter.shown.every((l) => l.endsWith(` · ${x.inUse}`)) &&
+        (await page.locator('[data-key^="sell:"]').count()) === 0,
+      `the page shows the server's answer: gold ${goldBefore} -> ${await stat(page, t.gold)}, "${await page.locator('#status').textContent()}", focus back on Sell All, sell list ${labelsAfter.shown.map((l) => `"${l}"`).join(', ')}`,
+      log,
+    );
+    await nothingHappens('only equipped items left');
+
+    // 8. Reload: the saved bag and gold come back from the server.
+    const goldAfter = await stat(page, t.gold);
+    await page.reload({ waitUntil: 'networkidle' });
+    const [resumedResponse] = await Promise.all([
+      page.waitForResponse((r) => path(r) === '/api/guest'),
+      page.getByRole('button', { name: new RegExp(t.continue) }).click(),
+    ]);
+    const resumed = (await resumedResponse.json()).state;
+    await page.locator('#scene-title', { hasText: t.town }).waitFor();
+    await page.locator('#tab-shop').click();
+    check(
+      resumed.gold === body.state.gold &&
+        sameBag(resumed.inventory, body.state.inventory) &&
+        resumed.weapon === 'oak_club' &&
+        resumed.armor === 'quilted_vest' &&
+        (await stat(page, t.gold)) === goldAfter &&
+        (await button.getAttribute('aria-disabled')) === 'true',
+      `reload + continue: ${resumed.gold} gold, bag ${JSON.stringify(resumed.inventory)}, Sell All still disabled`,
+      log,
+    );
+    check(
+      errors.length === 0 && consoleErrors.length === 0,
+      `no page errors and no console errors (${[...errors, ...consoleErrors].join('; ')})`,
+      log,
+    );
+  } finally {
+    await context.close();
+  }
+}
+
 // ---------------------------------------------------------------- layout (P1)
 
 const VIEWPORTS = [
@@ -2047,11 +2421,18 @@ const huntCases = [
 ];
 const gearCases = ['pt', 'en'].map((lang) => [`gear-${lang}`, (b, log) => gear(b, lang, log)]);
 const tradeCases = ['pt', 'en'].map((lang) => [`trade-${lang}`, (b, log) => trade(b, lang, log)]);
+const sellAllCases = ['pt', 'en'].flatMap((lang) =>
+  [1280, 390].map((width) => [
+    `sellall-${lang}-${width}`,
+    (b, log) => sellall(b, lang, width, log),
+  ]),
+);
 const cases = [
   ...(values.only === 'all' || values.only === 'keyboard' ? [['keyboard-en-1280', keyboard]] : []),
   ...(values.only === 'all' || values.only === 'hunt' ? huntCases : []),
   ...(values.only === 'all' || values.only === 'gear' ? gearCases : []),
   ...(values.only === 'all' || values.only === 'trade' ? tradeCases : []),
+  ...(values.only === 'all' || values.only === 'sellall' ? sellAllCases : []),
   ...(values.only === 'all' || values.only === 'layout'
     ? ['pt', 'en'].map((lang) => [`layout-${lang}`, (b, log) => layout(b, lang, log)])
     : []),

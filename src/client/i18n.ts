@@ -60,6 +60,13 @@ const pt = {
   sold: (item: string, gold: number) => `Vendeu: ${item}, +${gold} de ouro.`,
   inUse: 'em uso: remova para vender',
   nothingToSell: 'Nada para vender: a bolsa está vazia.',
+  sellAll: 'Vender tudo',
+  sellAllTitle: 'Vender tudo?',
+  sellAllText: (count: number, gold: number) =>
+    `Vender ${count === 1 ? '1 item' : `${count} itens`} por ${gold} de ouro.`,
+  sellAllKeeps: 'A arma e a armadura equipadas ficam com você.',
+  soldAll: (count: number, gold: number) =>
+    `Vendeu ${count === 1 ? '1 item' : `${count} itens`}, +${gold} de ouro.`,
   claimedIn: (zone: string, kills: number, xp: number, gold: number) =>
     `Coletado na ${zone}: ${kills} abates, +${xp} XP, +${gold} de ouro.`,
   forfeited: 'Você saiu antes da coleta: o progresso desde a última coleta foi perdido.',
@@ -95,6 +102,7 @@ const pt = {
     not_in_town: 'Comprar e vender só na Vila.',
     not_owned: 'Você não tem esse item.',
     item_in_use: 'Esse item está equipado. Remova-o antes de vender.',
+    nothing_to_sell: 'Nada para vender: só sobraram os itens equipados.',
     would_forfeit: 'Sair agora perde o progresso desde a última coleta.',
     generic: 'Algo deu errado. Tente de novo.',
   } as Record<string, string>,
@@ -175,6 +183,12 @@ const en: Strings = {
   sold: (item, gold) => `Sold: ${item}, +${gold} gold.`,
   inUse: 'in use: remove it to sell',
   nothingToSell: 'Nothing to sell: the bag is empty.',
+  sellAll: 'Sell All',
+  sellAllTitle: 'Sell everything?',
+  sellAllText: (count, gold) =>
+    `Sell ${count === 1 ? '1 item' : `${count} items`} for ${gold} gold.`,
+  sellAllKeeps: 'Your equipped weapon and armor stay with you.',
+  soldAll: (count, gold) => `Sold ${count === 1 ? '1 item' : `${count} items`}, +${gold} gold.`,
   claimedIn: (zone, kills, xp, gold) =>
     `Claimed in ${zone}: ${kills} kills, +${xp} XP, +${gold} gold.`,
   forfeited: 'You left before the claim: the progress since your last claim was lost.',
@@ -209,6 +223,7 @@ const en: Strings = {
     not_in_town: 'Buying and selling only work in town.',
     not_owned: 'You do not have that item.',
     item_in_use: 'That item is equipped. Remove it before selling.',
+    nothing_to_sell: 'Nothing to sell: only equipped items are left.',
     would_forfeit: 'Leaving now loses the progress since your last claim.',
     generic: 'Something went wrong. Please try again.',
   },

@@ -1,5 +1,6 @@
 import { ITEMS, SELL, SHOP, ZONES } from '../shared/content';
 import { MAX_STACK } from '../shared/progress';
+import { planSellAll } from '../shared/trade';
 import { EMOTE_COOLDOWN_MS } from './channel';
 import { Db, type CharacterRow } from './db';
 import {
@@ -104,6 +105,8 @@ async function route(request: Request, env: Env, deps: Deps, db: Db): Promise<Re
       return withCharacter(c, (row) => buy(c, row));
     case 'POST /api/sell':
       return withCharacter(c, (row) => sell(c, row));
+    case 'POST /api/sell-all':
+      return withCharacter(c, (row) => sellAll(c, row));
     case 'GET /api/ws':
       return withCharacter(c, (row) => joinChannel(request, env, row, db, deps.reportUsage));
   }
@@ -341,6 +344,27 @@ async function sell(c: Context, row: CharacterRow): Promise<Response> {
   // Conditional on rev: parallel sales of one copy, or a sale racing an equip, cannot both be saved.
   if (!(await c.db.saveCharacter(next))) return fail(409, 'conflict');
   return json({ claim: null, sold: { item, gold: price }, state: publicState(next, now) });
+}
+
+/**
+ * Sells every copy in the bag except the ones the weapon and armor columns point at (planSellAll),
+ * in town only, at the SELL prices, in one conditional save that spends one change of the budget.
+ * The body is never read: no item, price, count or gold from the client counts.
+ */
+async function sellAll(c: Context, row: CharacterRow): Promise<Response> {
+  if (row.zone !== 'town') return fail(403, 'not_in_town');
+  const plan = planSellAll(inventoryOf(row), row.weapon, row.armor);
+  if (plan.count === 0) return fail(409, 'nothing_to_sell');
+  const now = c.deps.now(row.id);
+  const next = changeBudget(
+    { ...row, gold: row.gold + plan.gold, inventory: JSON.stringify(plan.kept) },
+    now,
+  );
+  if (next instanceof Response) return next;
+  // Conditional on rev: a parallel Sell All, sale, purchase, equip or move cannot be saved over it.
+  if (!(await c.db.saveCharacter(next))) return fail(409, 'conflict');
+  const sold = { items: plan.sold, count: plan.count, gold: plan.gold };
+  return json({ claim: null, sold, state: publicState(next, now) });
 }
 
 async function equip(c: Context, row: CharacterRow): Promise<Response> {

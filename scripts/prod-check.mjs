@@ -7,6 +7,8 @@
 //
 // configured: guest, meadow, then every override attempt (test clock route, query, headers, body);
 // pending time must stay within real elapsed time, and a claim after 61 s must pay about 61 s.
+// Sell All (P5): a fresh guest in town has nothing to sell (409), and outside town it is refused
+// (403), whatever the body says.
 // not_configured (SESSION_KEYS missing or invalid): every game route answers 503 and nothing runs.
 import { parseArgs } from 'node:util';
 
@@ -86,8 +88,19 @@ if (values.expect === 'not_configured') {
 
 const guest = await call('POST', '/api/guest', {});
 check(guest.status === 201, `new guest -> ${guest.status}`);
+const forgedSale = { items: { oak_club: 99 }, gold: 1e9, count: 99, zone: 'town' };
+const emptyBag = await call('POST', '/api/sell-all', forgedSale);
+check(
+  emptyBag.status === 409 && emptyBag.body?.error === 'nothing_to_sell',
+  `Sell All by a fresh guest in town (forged body) -> ${emptyBag.status} ${emptyBag.body?.error}`,
+);
 const zone = await call('POST', '/api/zone', { zone: 'meadow' });
 check(zone.status === 200, `moved to the meadow -> ${zone.status}`);
+const outside = await call('POST', '/api/sell-all', forgedSale);
+check(
+  outside.status === 403 && outside.body?.error === 'not_in_town',
+  `Sell All in the meadow (forged body) -> ${outside.status} ${outside.body?.error}`,
+);
 const started = Date.now();
 const withinReal = (state, label) => {
   const real = Date.now() - started;

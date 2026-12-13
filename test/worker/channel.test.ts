@@ -867,6 +867,32 @@ describe('trade and zone doors', () => {
     expect((await connect(a.cookie, a.name)).welcome).toMatchObject({ zone: 'town' });
   });
 
+  // P5: Sell All exists over HTTP only (sell-all.test.ts); every spelling over the socket is refused
+  // like any other non-emote. Four frames stay inside the socket's message burst.
+  it('sell all messages over the socket are refused and change nothing', async () => {
+    const a = await join('town'); // in town Sell All is allowed over HTTP
+    await env.DB.prepare('UPDATE characters SET gold = 3, inventory = ? WHERE id = ?')
+      .bind(JSON.stringify({ oak_club: 2, mole_claw: 1 }), a.cookie.split('.')[2])
+      .run();
+    const before = await character(a);
+    const forged = [
+      { t: 'sell_all' },
+      { t: 'sellAll' },
+      { t: 'sell-all', items: { oak_club: 2 }, gold: 1e9 },
+      { t: 'sell', all: true },
+    ];
+    for (const message of forged) {
+      const errors = a.client.of('error').length;
+      a.client.send(message);
+      await a.client.next((m) => m.t === 'error' && a.client.of('error').length > errors);
+      expect(a.client.of('error').at(-1), JSON.stringify(message)).toMatchObject({
+        code: 'bad_emote',
+      });
+    }
+    expect(await character(a)).toEqual(before);
+    expect(a.client.closed).toBe(false);
+  });
+
   it('a refused move (409 would_forfeit) while connected: 0 rows, 0 channel requests, the player stays', async () => {
     const a = await join('meadow'); // entering the meadow starts the claim interval
     const b = await join('meadow');

@@ -1,11 +1,12 @@
 // PortMMO client: start screen, game panel and the channel connection. The client only sends
-// choices (play, zone and its confirmation, claim, equip, buy, sell, emote id); every number shown
+// choices (play, zone and its confirmation, claim, equip, buy, sell, sell all, emote id); every number shown
 // comes from the server, except the "since your last claim" estimate, which uses the same formula
 // and is replaced by the claim.
 import type {
   ActionResponse,
   GameState,
   PublicPlayer,
+  SellAllResponse,
   SellResponse,
   ServerMessage,
   StateResponse,
@@ -13,6 +14,7 @@ import type {
 } from '../shared/api';
 import { EMOTES, ITEMS, SELL, SHOP, ZONE_IDS, ZONES, type EmoteId } from '../shared/content';
 import { computeProgress } from '../shared/progress';
+import { planSellAll } from '../shared/trade';
 import { api, ApiError } from './api';
 import { EMOJI, emoteText, STRINGS, type Lang, type Strings } from './i18n';
 import { Scene, type SceneEvent } from './scene';
@@ -154,6 +156,11 @@ function renderStatic(): void {
   text('go-town', s.goTown);
   text('buy-title', s.buyTitle);
   text('sell-title', s.sellTitle);
+  text('sell-all', s.sellAll);
+  text('sell-all-title', s.sellAllTitle);
+  text('sell-all-keeps', s.sellAllKeeps);
+  text('sell-all-cancel', s.cancel);
+  text('sell-all-confirm', s.sellAll);
   renderForfeit();
   renderEmoteBar();
   if (connectionText) showConnection(connectionText);
@@ -272,8 +279,9 @@ function renderShop(itemName: (id: string) => string, st: GameState): void {
       return li;
     }),
   );
-  // Sell: one button per item with a copy to spare. An equipped item stays counted in the bag, so
-  // its last copy is "in use" and cannot be sold.
+  renderSellAll();
+  // Sell: one button per item with a copy to spare, with its bonus like the buy list. An equipped
+  // item stays counted in the bag, so its last copy is "in use" and cannot be sold.
   const owned = Object.entries(st.inventory).filter(([id, n]) => n > 0 && Object.hasOwn(SELL, id));
   $('sell').replaceChildren(
     ...(owned.length === 0
@@ -282,7 +290,7 @@ function renderShop(itemName: (id: string) => string, st: GameState): void {
           const li = document.createElement('li');
           const label = document.createElement('span');
           const inUse = (st.weapon === id ? 1 : 0) + (st.armor === id ? 1 : 0);
-          label.textContent = `${itemName(id)} ×${count}${count <= inUse ? ` · ${s.inUse}` : ''}`;
+          label.textContent = `${itemName(id)} (${bonusText(id)}) ×${count}${count <= inUse ? ` · ${s.inUse}` : ''}`;
           li.append(label);
           if (count > inUse)
             li.append(button(s.sell(SELL[id]!), () => void sell(id), `sell:${id}`));
@@ -512,16 +520,21 @@ function focusOpener(selector: string): void {
   else el?.closest<HTMLElement>('[role="tabpanel"]')?.focus();
 }
 
+/** Tab and Shift+Tab cycle through a modal dialog's buttons and never leave it. */
+function trapTab(modal: HTMLDialogElement, ids: string[]): void {
+  modal.addEventListener('keydown', (event) => {
+    if (event.key !== 'Tab') return;
+    const items = ids.map((id) => $(id));
+    const at = items.indexOf(document.activeElement as HTMLElement);
+    const next = event.shiftKey ? (at <= 0 ? items.length - 1 : at - 1) : (at + 1) % items.length;
+    event.preventDefault();
+    items[next]!.focus();
+  });
+}
+
 $('forfeit-cancel').addEventListener('click', () => dialog.close('cancel'));
 $('forfeit-confirm').addEventListener('click', () => dialog.close('confirm'));
-dialog.addEventListener('keydown', (event) => {
-  if (event.key !== 'Tab') return;
-  const items = [$('forfeit-cancel'), $('forfeit-confirm')];
-  const at = items.indexOf(document.activeElement as HTMLElement);
-  const next = event.shiftKey ? (at <= 0 ? items.length - 1 : at - 1) : (at + 1) % items.length;
-  event.preventDefault();
-  items[next]!.focus();
-});
+trapTab(dialog, ['forfeit-cancel', 'forfeit-confirm']);
 dialog.addEventListener('close', () => {
   const pending = forfeit;
   forfeit = null;
@@ -560,6 +573,62 @@ async function sell(item: string): Promise<void> {
     status(errorText(error));
   }
   // The last spare copy is gone with its button: keep focus in the shop panel.
+  if (document.activeElement === document.body) $('panel-shop').focus();
+}
+
+// ---------------------------------------------------------------- Sell All dialog
+
+/**
+ * "Sell All" asks first. The dialog shows how many copies would go and for how much gold, computed
+ * from the last server state with the server's own rule (planSellAll); the message after the sale
+ * shows the server's answer. Same pattern as the leave dialog: focus starts on Cancel, Tab stays
+ * inside, Esc is Cancel, focus goes back to the button. Only Confirm sends a request.
+ */
+const sellAllDialog = $<HTMLDialogElement>('sell-all-dialog');
+/** A Sell All request is on its way: the button waits for the answer. */
+let sellingAll = false;
+
+const sellAllPlan = () => (state ? planSellAll(state.inventory, state.weapon, state.armor) : null);
+
+/** Button state (aria-disabled keeps it focusable and announced) and the dialog's numbers. */
+function renderSellAll(): void {
+  const plan = sellAllPlan();
+  const b = $('sell-all');
+  if (!plan || plan.count === 0 || sellingAll) b.setAttribute('aria-disabled', 'true');
+  else b.removeAttribute('aria-disabled');
+  if (plan) quietText('sell-all-text', s.sellAllText(plan.count, plan.gold));
+}
+
+$('sell-all').addEventListener('click', () => {
+  const plan = sellAllPlan();
+  if (!plan || plan.count === 0 || sellingAll || sellAllDialog.open) return;
+  renderSellAll();
+  sellAllDialog.returnValue = ''; // Esc closes without a value: it must not reuse an earlier "confirm"
+  sellAllDialog.showModal();
+  $('sell-all-cancel').focus();
+});
+$('sell-all-cancel').addEventListener('click', () => sellAllDialog.close('cancel'));
+$('sell-all-confirm').addEventListener('click', () => sellAllDialog.close('confirm'));
+trapTab(sellAllDialog, ['sell-all-cancel', 'sell-all-confirm']);
+sellAllDialog.addEventListener('close', () => {
+  focusOpener('#sell-all');
+  if (sellAllDialog.returnValue === 'confirm') void sellEverything();
+});
+
+/** The body is empty on purpose: the server decides what is sold and for how much. */
+async function sellEverything(): Promise<void> {
+  sellingAll = true;
+  renderSellAll();
+  try {
+    const response = await api<SellAllResponse>('/api/sell-all', {});
+    setState(response.state);
+    status(s.soldAll(response.sold.count, response.sold.gold));
+  } catch (error) {
+    status(errorText(error));
+  } finally {
+    sellingAll = false;
+    renderSellAll();
+  }
   if (document.activeElement === document.body) $('panel-shop').focus();
 }
 

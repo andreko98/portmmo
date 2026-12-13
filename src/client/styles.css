@@ -358,6 +358,11 @@ p {
   margin-top: 1rem;
 }
 
+/* Sell All sits between the "Sell" title and the list it empties. */
+.sell-all {
+  margin-bottom: 0.5rem;
+}
+
 /* Confirmation dialog: centered by the browser (modal), never wider or taller than the window. */
 .dialog {
   max-width: min(28rem, calc(100vw - 2rem));

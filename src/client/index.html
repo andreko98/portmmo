@@ -160,6 +160,7 @@
               <h2 id="buy-title"></h2>
               <ul id="shop" class="list"></ul>
               <h2 id="sell-title" class="list-title"></h2>
+              <button id="sell-all" class="button sell-all" type="button"></button>
               <ul id="sell" class="list"></ul>
             </div>
           </section>
@@ -200,6 +201,22 @@
         <div class="dialog__actions">
           <button id="forfeit-cancel" class="button" type="button"></button>
           <button id="forfeit-confirm" class="button button--primary" type="button"></button>
+        </div>
+      </dialog>
+      <!-- Sell All: the count and the total before anything is sent; Cancel and Esc send nothing. -->
+      <dialog
+        id="sell-all-dialog"
+        class="dialog"
+        aria-modal="true"
+        aria-labelledby="sell-all-title"
+        aria-describedby="sell-all-text sell-all-keeps"
+      >
+        <h2 id="sell-all-title"></h2>
+        <p id="sell-all-text"></p>
+        <p id="sell-all-keeps"></p>
+        <div class="dialog__actions">
+          <button id="sell-all-cancel" class="button" type="button"></button>
+          <button id="sell-all-confirm" class="button button--primary" type="button"></button>
         </div>
       </dialog>
     </div>

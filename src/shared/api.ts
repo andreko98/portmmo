@@ -46,6 +46,14 @@ export interface SellResponse extends ActionResponse {
 }
 
 /**
+ * POST /api/sell-all: every copy not in use sold for the server's prices (copies per item, total
+ * copies, total gold). Refused with 409 `nothing_to_sell` when only equipped copies are left.
+ */
+export interface SellAllResponse extends ActionResponse {
+  sold: { items: Record<string, number>; count: number; gold: number };
+}
+
+/**
  * POST /api/zone refused with 409: leaving a hunting zone before the claim interval needs
  * `forfeit: true`. `lost` is what the move would give up (the progress since the last claim).
  */

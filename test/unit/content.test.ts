@@ -60,6 +60,7 @@ describe('content', () => {
         'not_in_town',
         'not_owned',
         'item_in_use',
+        'nothing_to_sell',
         'would_forfeit',
       ]) {
         expect(s.errors[code], `${s.htmlLang} ${code}`).toBeTruthy();
